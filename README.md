@@ -8,8 +8,9 @@ Forces maximum webcam quality in Discord so your camera stops randomly dropping 
 - **No Idle FPS Drops:** Stops Discord from cutting your webcam framerate after 15 seconds of silence or while muted.
 - **Prevent Resolution Downscaling:** Uses Discord's native no-degradation WebRTC encoder preference.
 - **Flip Own Preview (Local-Only):** Independently toggle horizontal (un-mirror) and vertical flip for your own camera preview without changing what anyone else sees.
-- **Right-Click Quick Menu:** Right-click your own video tile (or open the Discord Camera button dropdown) to toggle Flip H/V, Force Quality, Live Stats Pill, Resolution, or FPS without opening Settings.
-- **Pre-Call Camera Check Modal:** One-click camera preview button next to Mute/Deafen (and in the right-click menu) to inspect your live camera, swap devices, and adjust flip/resolution locally before turning on your cam in a call.
+- **Bottom-Panel Quick Access Button:** Camera icon next to Mute/Deafen — left-click opens the full WebcamPro quick menu (Camera Check, Force Quality, Live Stats Pill, Flip H/V, Resolution, FPS, OBS Studio controls, and Open WebcamPro Settings); right-click jumps straight into Camera Check. Toggleable independently from the Video button right-click menu.
+- **Right-Click Quick Menu:** Also available by right-clicking your own video preview tile or Discord's Camera button in calls.
+- **Pre-Call Camera Check Modal:** Local-only 16:9 preview with your flip settings applied, real negotiated `WxH · fps` readout, camera switcher, and quick controls before turning on your cam in a call.
 - **Live Stats Pill:** Subtle corner badge (`1080p · 30fps · 4.2 Mbps`) on your own preview showing live outbound encode stats and a green/amber health indicator.
 - **OBS WebSocket v5 Integration (Opt-In):** Connect directly to OBS Studio (`Tools -> WebSocket Server Settings`, port `4455`) with zero extra dependencies to auto start/stop OBS Virtual Camera with your Discord cam, switch OBS scenes & toggle source filters from the right-click tile menu, and sync Discord Mute/Deafen to an OBS scene or camera filter.
 - **Live Updates:** Changing sliders or toggles in **Settings -> Vencord -> Plugins -> WebcamPro** applies mid-call immediately.

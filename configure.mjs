@@ -49,6 +49,7 @@ if (wp.flipHorizontal === undefined) wp.flipHorizontal = true;
 if (wp.flipVertical === undefined) wp.flipVertical = false;
 if (wp.showStatsOverlay === undefined) wp.showStatsOverlay = true;
 if (wp.showPanelButton === undefined) wp.showPanelButton = true;
+if (wp.showVideoButtonMenu === undefined) wp.showVideoButtonMenu = true;
 if (optInAutoUpdate) {
     wp.autoUpdate = true;
 } else if (wp.autoUpdate === undefined) {

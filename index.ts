@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { plugins } from "@api/PluginManager";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
+import { openPluginModal } from "@components/settings";
 import { Logger } from "@utils/Logger";
 import { relaunch } from "@utils/native";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
@@ -13,7 +15,7 @@ import { MediaEngineStore, React, SelectedChannelStore, showToast } from "@webpa
 
 import { openCameraCheckModal } from "./CameraCheckModal";
 import {
-    createCameraCheckButton,
+    createQuickAccessButton,
     createUserContextPatch,
     createVideoDeviceContextPatch,
     WebcamProMenuActions
@@ -588,8 +590,14 @@ const settings = definePluginSettings({
     },
     showPanelButton: {
         type: OptionType.BOOLEAN,
-        displayName: "Show Camera Check Button in Bottom Panel",
-        description: "Adds a one-click local Camera Check preview button next to Mute and Deafen.",
+        displayName: "Show Bottom-Panel Quick Access Button",
+        description: "Shows the WebcamPro quick-access button next to Mute & Deafen (left-click: quick options menu, right-click: Camera Check).",
+        default: true
+    },
+    showVideoButtonMenu: {
+        type: OptionType.BOOLEAN,
+        displayName: "Show Right-Click Menu on Video Button",
+        description: "Adds the WebcamPro submenu to Discord's Camera / Video button menu in calls (does not affect right-clicking your video preview tile).",
         default: true
     },
     obsEnabled: {
@@ -691,6 +699,7 @@ const menuActions: WebcamProMenuActions = {
         flipHorizontal: settings.store.flipHorizontal,
         flipVertical: settings.store.flipVertical,
         showStatsOverlay: settings.store.showStatsOverlay,
+        showVideoButtonMenu: settings.store.showVideoButtonMenu,
         obsEnabled: settings.store.obsEnabled,
         obsSnapshot
     }),
@@ -719,34 +728,42 @@ const menuActions: WebcamProMenuActions = {
         refreshActiveConnections();
     },
     openCameraCheck: () => launchCameraCheckModal(),
-    obsRefresh: () => {
-        void refreshObsSnapshot(false);
+    openPluginSettings: () => {
+        const plugin = plugins.WebcamPro;
+        if (plugin) {
+            openPluginModal(plugin);
+        } else {
+            showToast({ text: "Could not open WebcamPro settings modal.", variant: "critical" });
+        }
     },
-    obsToggleVirtualCam: () => {
+    obsRefresh: onUpdated => {
+        void refreshObsSnapshot(false).then(() => onUpdated?.());
+    },
+    obsToggleVirtualCam: onUpdated => {
         if (!Native?.obsSetVirtualCam) return;
         const next = !obsSnapshot?.virtualCamActive;
         void Native.obsSetVirtualCam(getObsConfig(), next).then(res => {
             if (res.ok) {
                 startedVirtualCamByPlugin = false;
                 showToast({ text: `OBS Virtual Camera turned ${next ? "ON" : "OFF"}.`, variant: "success" });
-                void refreshObsSnapshot(true);
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
             } else {
                 showToast({ text: `OBS Virtual Camera error: ${res.error ?? "failed"}`, variant: "critical" });
             }
         });
     },
-    obsSwitchScene: sceneName => {
+    obsSwitchScene: (sceneName, onUpdated) => {
         if (!Native?.obsSwitchScene) return;
         void Native.obsSwitchScene(getObsConfig(), sceneName).then(res => {
             if (res.ok) {
                 showToast({ text: `Switched OBS scene to "${sceneName}".`, variant: "success" });
-                void refreshObsSnapshot(true);
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
             } else {
                 showToast({ text: `OBS scene switch failed: ${res.error ?? "failed"}`, variant: "critical" });
             }
         });
     },
-    obsToggleFilter: (sourceName, filterName, nextEnabled) => {
+    obsToggleFilter: (sourceName, filterName, nextEnabled, onUpdated) => {
         if (!Native?.obsSetFilter) return;
         void Native.obsSetFilter(getObsConfig(), sourceName, filterName, nextEnabled).then(res => {
             if (res.ok) {
@@ -754,7 +771,7 @@ const menuActions: WebcamProMenuActions = {
                     text: `OBS filter "${filterName}" ${nextEnabled ? "enabled" : "disabled"}.`,
                     variant: "success"
                 });
-                void refreshObsSnapshot(true);
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
             } else {
                 showToast({ text: `OBS filter error: ${res.error ?? "failed"}`, variant: "critical" });
             }
@@ -762,12 +779,12 @@ const menuActions: WebcamProMenuActions = {
     }
 };
 
-const CameraCheckPanelButton = createCameraCheckButton(
+const QuickAccessPanelButton = createQuickAccessButton(
     () => {
         const { showPanelButton } = settings.use(["showPanelButton"]);
         return isRunning && showPanelButton;
     },
-    () => launchCameraCheckModal()
+    menuActions
 );
 
 function onVoiceOrMediaStoreChange() {
@@ -809,7 +826,7 @@ export default definePlugin({
         }
     ],
 
-    CameraCheckButton: CameraCheckPanelButton,
+    CameraCheckButton: QuickAccessPanelButton,
 
     start() {
         isRunning = true;
