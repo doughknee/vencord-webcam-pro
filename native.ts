@@ -39,6 +39,11 @@ import {
     obsToggleRecord as runObsToggleRecord,
     obsToggleRecordPause as runObsToggleRecordPause
 } from "./obsClient";
+import {
+    OnAirPayload,
+    OnAirWebhookResult,
+    sendOnAirWebhook as runSendOnAirWebhook
+} from "./onAirClient";
 
 const execFileAsync = promisify(execFile);
 
@@ -195,7 +200,7 @@ async function runUpdateTransaction(): Promise<UpdateCheckResult> {
                 .catch(() => "native.ts");
             nativeChanged = changedFiles.split(/\r?\n/).some(f => {
                 const name = f.trim();
-                return name === "native.ts" || name === "obsClient.ts" || name === "amaranClient.ts";
+                return name === "native.ts" || name === "obsClient.ts" || name === "amaranClient.ts" || name === "onAirClient.ts";
             });
 
             // Fast-forward only to the exact verified SHA
@@ -327,4 +332,8 @@ export async function amaranSetBrightness(_event: IpcMainInvokeEvent, cfg: Amara
 
 export async function amaranSetState(_event: IpcMainInvokeEvent, cfg: AmaranConfig, on: boolean, percent?: number): Promise<AmaranStatusResult> {
     return runAmaranSetState(cfg, on, percent);
+}
+
+export async function sendOnAirWebhook(_event: IpcMainInvokeEvent, url: string, payload: OnAirPayload): Promise<OnAirWebhookResult> {
+    return runSendOnAirWebhook(url, payload);
 }

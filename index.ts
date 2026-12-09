@@ -110,6 +110,8 @@ let voiceSyncPending = false;
 let amaranSyncRunning = false;
 let amaranSyncPending = false;
 let lastObsAutoLaunchMs = 0;
+let lastOnAirKey = "";
+let onAirHeartbeatInterval: number | null = null;
 
 function notifyLiveIndicatorListeners() {
     for (const cb of liveIndicatorListeners) {
@@ -371,6 +373,48 @@ async function applyObsLandingPreset(mode: "auto" | "warn", expectedSeq?: number
     return switchedCollection;
 }
 
+function pushOnAirWebhook(force = false) {
+    const url = (settings.store.onAirWebhookUrl ?? "").trim();
+    if (!isRunning || !url || !Native?.sendOnAirWebhook) return;
+
+    const discordCam = isCamActiveInVoice();
+    const obsOk = Boolean(settings.store.obsEnabled && obsLiveStatus?.ok);
+    const payload = {
+        source: "webcam_pro" as const,
+        discord_cam: discordCam,
+        ...(obsOk
+            ? {
+                obs_vcam: Boolean(obsLiveStatus?.virtualCamActive),
+                obs_recording: Boolean(obsLiveStatus?.recording),
+                obs_streaming: Boolean(obsLiveStatus?.streaming)
+            }
+            : {})
+    };
+
+    const key = JSON.stringify(payload);
+    const active = discordCam || Boolean(obsOk && (obsLiveStatus?.virtualCamActive || obsLiveStatus?.recording || obsLiveStatus?.streaming));
+    if (!force && key === lastOnAirKey) return;
+    lastOnAirKey = key;
+
+    void Native.sendOnAirWebhook(url, payload).catch(() => {});
+
+    if (active && onAirHeartbeatInterval === null) {
+        onAirHeartbeatInterval = window.setInterval(() => {
+            if (!isRunning || !(settings.store.onAirWebhookUrl ?? "").trim()) {
+                if (onAirHeartbeatInterval !== null) {
+                    window.clearInterval(onAirHeartbeatInterval);
+                    onAirHeartbeatInterval = null;
+                }
+                return;
+            }
+            pushOnAirWebhook(true);
+        }, 25_000);
+    } else if (!active && onAirHeartbeatInterval !== null) {
+        window.clearInterval(onAirHeartbeatInterval);
+        onAirHeartbeatInterval = null;
+    }
+}
+
 function applyObsLiveStatusSideEffects(next: ObsLiveStatus) {
     const prevKey = obsLiveStatus
         ? `${obsLiveStatus.ok}|${obsLiveStatus.recording}|${obsLiveStatus.recordPaused}|${obsLiveStatus.streaming}`
@@ -380,6 +424,7 @@ function applyObsLiveStatusSideEffects(next: ObsLiveStatus) {
 
     if (prevKey !== nextKey) {
         notifyLiveIndicatorListeners();
+        pushOnAirWebhook(false);
     }
 
     // Opt-in Auto Streamer Mode (strictly OFF by default; fail closed on OBS disconnect so we never drop protection mid-stream)
@@ -534,7 +579,14 @@ async function reconcileAmaranWithCamera() {
 }
 
 async function handleDiscordVoiceStateChange() {
-    if (!isRunning || (!settings.store.obsEnabled && !settings.store.amaranEnabled) || !Native) return;
+    if (!isRunning || !Native) return;
+
+    // Report Discord cam transitions to optional LAN On-Air webhook (even if OBS/Amaran are off)
+    if ((settings.store.onAirWebhookUrl ?? "").trim()) {
+        pushOnAirWebhook(false);
+    }
+
+    if (!settings.store.obsEnabled && !settings.store.amaranEnabled) return;
 
     // Trigger serialized Amaran reconciliation independently so it never blocks or races OBS
     if (settings.store.amaranEnabled && settings.store.amaranAutoSync) {
@@ -1186,6 +1238,13 @@ const settings = definePluginSettings({
             onValueRender: (v: number) => `${Math.round(v)}%`
         }
     },
+    onAirWebhookUrl: {
+        type: OptionType.STRING,
+        displayName: "On-Air Tally LAN Webhook URL (Optional)",
+        description: "Optional Home Assistant / LAN webhook (localhost or private IP only, e.g. http://10.205.0.81:8123/api/webhook/on_air_tally_update) to drive an On-Air tally lamp.",
+        default: "",
+        placeholder: "http://10.205.0.81:8123/api/webhook/on_air_tally_update"
+    },
 
     // --- UPDATES ---
     sectionUpdates: {
@@ -1526,6 +1585,11 @@ export default definePlugin({
             window.clearTimeout(reloadTimer);
             reloadTimer = null;
         }
+        if (onAirHeartbeatInterval !== null) {
+            window.clearInterval(onAirHeartbeatInterval);
+            onAirHeartbeatInterval = null;
+        }
+        lastOnAirKey = "";
         MediaEngineStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
         SelectedChannelStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
         PopoutWindowStore?.removeChangeListener?.(onPopoutWindowStoreChange);
