@@ -9,6 +9,7 @@ Forces maximum webcam quality in Discord so your camera stops randomly dropping 
 - **Prevent Resolution Downscaling:** Uses Discord's native no-degradation WebRTC encoder preference.
 - **Flip Own Preview (Local-Only):** Independently toggle horizontal (un-mirror) and vertical flip for your own camera preview without changing what anyone else sees.
 - **Live Updates:** Changing sliders or toggles in **Settings -> Vencord -> Plugins -> WebcamPro** applies mid-call immediately.
+- **Auto-Updates on Discord Launch:** Whenever Discord opens, WebcamPro silently checks GitHub in the background (zero console popups), pulls any new update, rebuilds in <1s, and reloads cleanly if you're not in a voice call. Can be toggled off in plugin settings.
 
 ## Install or Update
 

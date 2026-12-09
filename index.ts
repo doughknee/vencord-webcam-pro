@@ -6,11 +6,15 @@
 
 import { definePluginSettings } from "@api/Settings";
 import { Logger } from "@utils/Logger";
-import definePlugin, { OptionType } from "@utils/types";
+import definePlugin, { OptionType, PluginNative } from "@utils/types";
+import { SelectedChannelStore, showToast } from "@webpack/common";
 
 const logger = new Logger("WebcamPro");
 
+const Native = VencordNative.pluginHelpers.WebcamPro as PluginNative<typeof import("./native")> | undefined;
+
 const STYLE_ID = "webcam-pro-flip-css";
+const SESSION_CHECKED_KEY = "webcamProUpdateChecked";
 
 interface VideoResolution {
     width: number;
@@ -43,6 +47,7 @@ interface VideoQualityManagerLike {
 const activeConnections = new Set<RtcConnectionLike>();
 let isRunning = false;
 let lastAppliedQuality: Record<string, unknown> | null = null;
+let updateTimer: number | null = null;
 
 function parseResolution(value: string): { width: number; height: number; } {
     const [w, h] = value.split("x").map(Number);
@@ -98,6 +103,46 @@ function refreshActiveConnections() {
         } catch (err) {
             logger.warn("Failed to refresh active RTC connection quality", err);
         }
+    }
+}
+
+async function runAutoUpdateCheck(force = false) {
+    if (!Native?.checkAndUpdate) return null;
+    if (!force && !settings.store.autoUpdate) return null;
+
+    try {
+        if (!force && sessionStorage.getItem(SESSION_CHECKED_KEY) === "1") {
+            return null;
+        }
+        sessionStorage.setItem(SESSION_CHECKED_KEY, "1");
+    } catch {
+        // Ignore sessionStorage errors
+    }
+
+    try {
+        const res = await Native.checkAndUpdate();
+        logger.info("Auto-update check:", res);
+
+        if (res.status === "updated") {
+            const inVoiceCall = Boolean(SelectedChannelStore?.getVoiceChannelId?.());
+            if (settings.store.autoReloadOnUpdate && !inVoiceCall) {
+                showToast({
+                    text: `WebcamPro updated (${res.commit ?? "latest"}) - reloading Discord...`,
+                    variant: "success"
+                });
+                window.setTimeout(() => location.reload(), 1500);
+            } else {
+                showToast({
+                    text: `WebcamPro updated (${res.commit ?? "latest"}) - press Ctrl+R when ready.`,
+                    variant: "success",
+                    duration: 6000
+                });
+            }
+        }
+        return res;
+    } catch (err) {
+        logger.warn("Auto-update check failed", err);
+        return null;
     }
 }
 
@@ -169,12 +214,24 @@ const settings = definePluginSettings({
         description: "Flips your own webcam preview upside down. Local only.",
         default: false,
         onChange: () => updatePreviewFlipCss()
+    },
+    autoUpdate: {
+        type: OptionType.BOOLEAN,
+        displayName: "Auto-Update on Discord Launch",
+        description: "Silently checks GitHub for WebcamPro updates when Discord opens and rebuilds in the background (never overwrites local edits).",
+        default: true
+    },
+    autoReloadOnUpdate: {
+        type: OptionType.BOOLEAN,
+        displayName: "Auto-Reload After Update",
+        description: "Automatically reloads Discord once an update finishes building (skipped if you are already in a voice call).",
+        default: true
     }
 });
 
 export default definePlugin({
     name: "WebcamPro",
-    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, and adds local-only horizontal/vertical preview flipping.",
+    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping, and auto-updates on Discord launch.",
     authors: [{ name: "Doni", id: 0n }],
     settings,
 
@@ -198,6 +255,14 @@ export default definePlugin({
         isRunning = true;
         updatePreviewFlipCss();
         refreshActiveConnections();
+
+        if (settings.store.autoUpdate) {
+            updateTimer = window.setTimeout(() => {
+                updateTimer = null;
+                void runAutoUpdateCheck(false);
+            }, 3000);
+        }
+
         (window as unknown as Record<string, unknown>).__webcamPro = {
             getStatus: () => ({
                 running: isRunning,
@@ -205,12 +270,17 @@ export default definePlugin({
                 activeConnections: activeConnections.size,
                 lastAppliedQuality
             }),
-            refresh: () => refreshActiveConnections()
+            refresh: () => refreshActiveConnections(),
+            checkUpdate: () => runAutoUpdateCheck(true)
         };
     },
 
     stop() {
         isRunning = false;
+        if (updateTimer !== null) {
+            window.clearTimeout(updateTimer);
+            updateTimer = null;
+        }
         updatePreviewFlipCss();
         refreshActiveConnections();
         delete (window as unknown as Record<string, unknown>).__webcamPro;
