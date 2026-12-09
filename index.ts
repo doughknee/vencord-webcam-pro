@@ -18,7 +18,9 @@ import {
     React,
     SelectedChannelStore,
     showToast,
-    StreamerModeStore
+    StreamerModeStore,
+    UserStore,
+    VoiceStateStore
 } from "@webpack/common";
 
 import type { AmaranConfig, AmaranStatusResult } from "./amaranClient";
@@ -378,27 +380,18 @@ function pushOnAirWebhook(force = false) {
     if (!isRunning || !url || !Native?.sendOnAirWebhook) return;
 
     const discordCam = isCamActiveInVoice();
-    const obsOk = Boolean(settings.store.obsEnabled && obsLiveStatus?.ok);
     const payload = {
         source: "webcam_pro" as const,
-        discord_cam: discordCam,
-        ...(obsOk
-            ? {
-                obs_vcam: Boolean(obsLiveStatus?.virtualCamActive),
-                obs_recording: Boolean(obsLiveStatus?.recording),
-                obs_streaming: Boolean(obsLiveStatus?.streaming)
-            }
-            : {})
+        discord_cam: discordCam
     };
 
     const key = JSON.stringify(payload);
-    const active = discordCam || Boolean(obsOk && (obsLiveStatus?.virtualCamActive || obsLiveStatus?.recording || obsLiveStatus?.streaming));
     if (!force && key === lastOnAirKey) return;
     lastOnAirKey = key;
 
     void Native.sendOnAirWebhook(url, payload).catch(() => {});
 
-    if (active && onAirHeartbeatInterval === null) {
+    if (discordCam && onAirHeartbeatInterval === null) {
         onAirHeartbeatInterval = window.setInterval(() => {
             if (!isRunning || !(settings.store.onAirWebhookUrl ?? "").trim()) {
                 if (onAirHeartbeatInterval !== null) {
@@ -409,7 +402,7 @@ function pushOnAirWebhook(force = false) {
             }
             pushOnAirWebhook(true);
         }, 25_000);
-    } else if (!active && onAirHeartbeatInterval !== null) {
+    } else if (!discordCam && onAirHeartbeatInterval !== null) {
         window.clearInterval(onAirHeartbeatInterval);
         onAirHeartbeatInterval = null;
     }
@@ -424,7 +417,6 @@ function applyObsLiveStatusSideEffects(next: ObsLiveStatus) {
 
     if (prevKey !== nextKey) {
         notifyLiveIndicatorListeners();
-        pushOnAirWebhook(false);
     }
 
     // Opt-in Auto Streamer Mode (strictly OFF by default; fail closed on OBS disconnect so we never drop protection mid-stream)
@@ -520,7 +512,18 @@ async function refreshObsSnapshot(force = false): Promise<ObsSnapshot | null> {
 }
 
 function isCamActiveInVoice(): boolean {
-    return Boolean(SelectedChannelStore?.getVoiceChannelId?.() && MediaEngineStore?.isVideoEnabled?.());
+    if (!SelectedChannelStore?.getVoiceChannelId?.()) return false;
+    if (MediaEngineStore?.isVideoEnabled?.()) return true;
+    try {
+        const meId = UserStore?.getCurrentUser?.()?.id;
+        if (meId) {
+            const vs = VoiceStateStore?.getVoiceStateForUser?.(meId) as { selfVideo?: boolean; } | undefined;
+            if (vs?.selfVideo) return true;
+        }
+    } catch {
+        // Ignore store access errors
+    }
+    return false;
 }
 
 async function reconcileAmaranWithCamera() {
@@ -1241,9 +1244,13 @@ const settings = definePluginSettings({
     onAirWebhookUrl: {
         type: OptionType.STRING,
         displayName: "On-Air Tally LAN Webhook URL (Optional)",
-        description: "Optional Home Assistant / LAN webhook (localhost or private IP only, e.g. http://10.205.0.81:8123/api/webhook/on_air_tally_update) to drive an On-Air tally lamp.",
+        description: "Optional Home Assistant / LAN webhook (localhost or private IP only) to report Discord camera on/off to an On-Air tally lamp.",
         default: "",
-        placeholder: "http://10.205.0.81:8123/api/webhook/on_air_tally_update"
+        placeholder: "http://10.205.0.81:8123/api/webhook/on_air_tally_update",
+        onChange: () => {
+            lastOnAirKey = "";
+            pushOnAirWebhook(true);
+        }
     },
 
     // --- UPDATES ---
@@ -1547,7 +1554,13 @@ export default definePlugin({
 
         MediaEngineStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
         SelectedChannelStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
+        VoiceStateStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
         PopoutWindowStore?.addChangeListener?.(onPopoutWindowStoreChange);
+
+        lastOnAirKey = "";
+        if ((settings.store.onAirWebhookUrl ?? "").trim()) {
+            pushOnAirWebhook(true);
+        }
 
         if (settings.store.obsEnabled) {
             void refreshObsSnapshot(true);
@@ -1589,9 +1602,15 @@ export default definePlugin({
             window.clearInterval(onAirHeartbeatInterval);
             onAirHeartbeatInterval = null;
         }
+        const hadActiveOnAir = lastOnAirKey.includes("\"discord_cam\":true");
         lastOnAirKey = "";
+        const stopWebhookUrl = (settings.store.onAirWebhookUrl ?? "").trim();
+        if (hadActiveOnAir && stopWebhookUrl && Native?.sendOnAirWebhook) {
+            void Native.sendOnAirWebhook(stopWebhookUrl, { source: "webcam_pro", discord_cam: false }).catch(() => {});
+        }
         MediaEngineStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
         SelectedChannelStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
+        VoiceStateStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
         PopoutWindowStore?.removeChangeListener?.(onPopoutWindowStoreChange);
 
         if (streamerModeEnabledByPlugin) {
