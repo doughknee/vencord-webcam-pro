@@ -11,6 +11,7 @@ Forces maximum webcam quality in Discord so your camera stops randomly dropping 
 - **Right-Click Quick Menu:** Right-click your own video tile (or open the Discord Camera button dropdown) to toggle Flip H/V, Force Quality, Live Stats Pill, Resolution, or FPS without opening Settings.
 - **Pre-Call Camera Check Modal:** One-click camera preview button next to Mute/Deafen (and in the right-click menu) to inspect your live camera, swap devices, and adjust flip/resolution locally before turning on your cam in a call.
 - **Live Stats Pill:** Subtle corner badge (`1080p · 30fps · 4.2 Mbps`) on your own preview showing live outbound encode stats and a green/amber health indicator.
+- **OBS WebSocket v5 Integration (Opt-In):** Connect directly to OBS Studio (`Tools -> WebSocket Server Settings`, port `4455`) with zero extra dependencies to auto start/stop OBS Virtual Camera with your Discord cam, switch OBS scenes & toggle source filters from the right-click tile menu, and sync Discord Mute/Deafen to an OBS scene or camera filter.
 - **Live Updates:** Changing sliders or toggles in **Settings -> Vencord -> Plugins -> WebcamPro** applies mid-call immediately.
 - **Opt-In Auto-Updates & One-Click Update Check:** Off by default for security transparency. Enable **Auto-Update on Discord Launch** in plugin settings (or pass `-AutoUpdate` / `AUTO_UPDATE=1` on install) for silent background fast-forward updates on launch, or click **Check for Updates Now** anytime.
 

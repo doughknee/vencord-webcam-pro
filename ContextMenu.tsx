@@ -9,6 +9,8 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { findComponentByCodeLazy } from "@webpack";
 import { Menu, React, UserStore } from "@webpack/common";
 
+import type { ObsSnapshot } from "./obsClient";
+
 export interface WebcamProMenuActions {
     getState: () => {
         forceQuality: boolean;
@@ -17,6 +19,8 @@ export interface WebcamProMenuActions {
         flipHorizontal: boolean;
         flipVertical: boolean;
         showStatsOverlay: boolean;
+        obsEnabled: boolean;
+        obsSnapshot: ObsSnapshot | null;
     };
     toggleForceQuality: () => void;
     toggleFlipH: () => void;
@@ -25,6 +29,10 @@ export interface WebcamProMenuActions {
     setResolution: (res: string) => void;
     setFps: (fps: number) => void;
     openCameraCheck: () => void;
+    obsRefresh: () => void;
+    obsToggleVirtualCam: () => void;
+    obsSwitchScene: (sceneName: string) => void;
+    obsToggleFilter: (sourceName: string, filterName: string, nextEnabled: boolean) => void;
 }
 
 const PanelButton = findComponentByCodeLazy(".GREEN,positionKeyStemOverride:");
@@ -58,8 +66,78 @@ export function createCameraCheckButton(
     }, { noop: true });
 }
 
+function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null) {
+    const connected = Boolean(snap?.ok);
+    const scenes = snap?.scenes ?? [];
+    const filters = snap?.filters ?? [];
+
+    return (
+        <Menu.MenuItem id="webcam-pro-obs" label="OBS Studio">
+            {connected ? (
+                <>
+                    <Menu.MenuCheckboxItem
+                        id="webcam-pro-obs-vcam"
+                        label="OBS Virtual Camera"
+                        checked={Boolean(snap?.virtualCamActive)}
+                        action={actions.obsToggleVirtualCam}
+                    />
+                    <Menu.MenuSeparator />
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-scenes"
+                        label={`Scene${snap?.currentScene ? ` (${snap.currentScene})` : ""}`}
+                        disabled={scenes.length === 0}
+                    >
+                        {scenes.map(sceneName => (
+                            <Menu.MenuRadioItem
+                                key={sceneName}
+                                id={`webcam-pro-obs-scene-${sceneName}`}
+                                group="webcam-pro-obs-scene"
+                                label={sceneName}
+                                checked={snap?.currentScene === sceneName}
+                                action={() => actions.obsSwitchScene(sceneName)}
+                            />
+                        ))}
+                    </Menu.MenuItem>
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-filters"
+                        label={`Filters (${filters.length})`}
+                        disabled={filters.length === 0}
+                    >
+                        {filters.map(f => (
+                            <Menu.MenuCheckboxItem
+                                key={`${f.sourceName}::${f.filterName}`}
+                                id={`webcam-pro-obs-filter-${f.sourceName}-${f.filterName}`}
+                                label={`${f.sourceName}: ${f.filterName}`}
+                                checked={f.filterEnabled}
+                                action={() => actions.obsToggleFilter(f.sourceName, f.filterName, !f.filterEnabled)}
+                            />
+                        ))}
+                    </Menu.MenuItem>
+                    <Menu.MenuSeparator />
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-refresh"
+                        label="Refresh OBS State"
+                        action={actions.obsRefresh}
+                    />
+                </>
+            ) : (
+                <Menu.MenuItem
+                    id="webcam-pro-obs-connect"
+                    label={snap?.error ? "OBS Offline (Click to Retry)" : "Connect / Refresh OBS"}
+                    action={actions.obsRefresh}
+                />
+            )}
+        </Menu.MenuItem>
+    );
+}
+
 function buildWebcamProSubmenu(actions: WebcamProMenuActions) {
     const state = actions.getState();
+
+    // Refresh OBS snapshot quietly in background when opening menu so state stays fresh
+    if (state.obsEnabled) {
+        actions.obsRefresh();
+    }
 
     return (
         <Menu.MenuGroup key="webcam-pro-group">
@@ -124,6 +202,12 @@ function buildWebcamProSubmenu(actions: WebcamProMenuActions) {
                         />
                     ))}
                 </Menu.MenuItem>
+                {state.obsEnabled && (
+                    <>
+                        <Menu.MenuSeparator />
+                        {buildObsSubmenu(actions, state.obsSnapshot)}
+                    </>
+                )}
             </Menu.MenuItem>
         </Menu.MenuGroup>
     );

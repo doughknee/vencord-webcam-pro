@@ -18,6 +18,7 @@ import {
     createVideoDeviceContextPatch,
     WebcamProMenuActions
 } from "./ContextMenu";
+import type { ObsConfig, ObsSnapshot } from "./obsClient";
 import { clearStatsHud, StatsConnectionLike, updateStatsHud } from "./StatsHud";
 
 const logger = new Logger("WebcamPro");
@@ -70,6 +71,15 @@ let updateTimer: number | null = null;
 let reloadTimer: number | null = null;
 let statsInterval: number | null = null;
 let statsTickInFlight = false;
+
+// OBS runtime state
+let obsSnapshot: ObsSnapshot | null = null;
+let obsRefreshInFlight = false;
+let lastObsRefreshMs = 0;
+let lastCamActiveInVoice = false;
+let lastMuteSyncActive = false;
+let startedVirtualCamByPlugin = false;
+let sceneBeforeMute: string | null = null;
 
 function cloneWithPrototype<T extends object>(obj: T, patch: Partial<T>): T {
     return Object.assign(Object.create(Object.getPrototypeOf(obj)), obj, patch);
@@ -190,6 +200,117 @@ function getDiscordSelectedCameraName(): string | null {
         return (id && devices?.[id]?.name) ? devices[id].name! : null;
     } catch {
         return null;
+    }
+}
+
+function getObsConfig(): ObsConfig {
+    return {
+        host: settings.store.obsHost || "127.0.0.1",
+        port: Number(settings.store.obsPort) || 4455,
+        password: settings.store.obsPassword || ""
+    };
+}
+
+async function refreshObsSnapshot(force = false) {
+    if (!isRunning || !settings.store.obsEnabled || !Native?.obsGetSnapshot) return null;
+    const now = Date.now();
+    if (!force && (obsRefreshInFlight || now - lastObsRefreshMs < 2000)) {
+        return obsSnapshot;
+    }
+
+    obsRefreshInFlight = true;
+    lastObsRefreshMs = now;
+    try {
+        const snap = await Native.obsGetSnapshot(getObsConfig());
+        obsSnapshot = snap;
+        return snap;
+    } catch (err) {
+        obsSnapshot = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        return obsSnapshot;
+    } finally {
+        obsRefreshInFlight = false;
+    }
+}
+
+async function handleDiscordVoiceStateChange() {
+    if (!isRunning || !settings.store.obsEnabled || !Native) return;
+
+    const inVoice = Boolean(SelectedChannelStore?.getVoiceChannelId?.());
+    const videoOn = Boolean(MediaEngineStore?.isVideoEnabled?.());
+    const selfMute = Boolean(MediaEngineStore?.isSelfMute?.());
+    const selfDeaf = Boolean(MediaEngineStore?.isSelfDeaf?.());
+
+    const camActiveInVoice = inVoice && videoOn;
+    const cfg = getObsConfig();
+
+    // 1. Auto Start/Stop OBS Virtual Camera
+    if (camActiveInVoice !== lastCamActiveInVoice) {
+        lastCamActiveInVoice = camActiveInVoice;
+
+        if (settings.store.obsAutoVirtualCam) {
+            if (camActiveInVoice) {
+                const camName = (getDiscordSelectedCameraName() ?? "").toLowerCase();
+                if (camName.includes("obs")) {
+                    const res = await Native.obsSetVirtualCam(cfg, true).catch(() => ({ ok: false, changed: false }));
+                    if (res.ok && res.changed) {
+                        startedVirtualCamByPlugin = true;
+                        logger.info("Started OBS Virtual Camera automatically.");
+                        void refreshObsSnapshot(true);
+                    }
+                }
+            } else if (startedVirtualCamByPlugin) {
+                startedVirtualCamByPlugin = false;
+                await Native.obsSetVirtualCam(cfg, false).catch(() => {});
+                logger.info("Stopped OBS Virtual Camera automatically.");
+                void refreshObsSnapshot(true);
+            }
+        }
+    }
+
+    // 2. Mute / Deafen -> OBS scene or filter sync
+    const trigger = settings.store.obsSyncTrigger;
+    const muteSyncActive = inVoice && (
+        trigger === "deafen"
+            ? selfDeaf
+            : trigger === "mute_or_deafen"
+                ? (selfMute || selfDeaf)
+                : false
+    );
+
+    if (muteSyncActive !== lastMuteSyncActive) {
+        lastMuteSyncActive = muteSyncActive;
+
+        const targetScene = (settings.store.obsMuteScene ?? "").trim();
+        const filterSource = (settings.store.obsMuteFilterSource ?? "").trim();
+        const filterName = (settings.store.obsMuteFilterName ?? "").trim();
+
+        if (muteSyncActive) {
+            if (targetScene) {
+                const snap = await refreshObsSnapshot(true);
+                if (snap?.ok && snap.currentScene && snap.currentScene !== targetScene) {
+                    sceneBeforeMute = snap.currentScene;
+                }
+                await Native.obsSwitchScene(cfg, targetScene).catch(() => {});
+            }
+            if (filterSource && filterName) {
+                await Native.obsSetFilter(cfg, filterSource, filterName, true).catch(() => {});
+            }
+            if (targetScene || (filterSource && filterName)) {
+                void refreshObsSnapshot(true);
+            }
+        } else {
+            if (sceneBeforeMute) {
+                const restore = sceneBeforeMute;
+                sceneBeforeMute = null;
+                await Native.obsSwitchScene(cfg, restore).catch(() => {});
+            }
+            if (filterSource && filterName) {
+                await Native.obsSetFilter(cfg, filterSource, filterName, false).catch(() => {});
+            }
+            if (targetScene || (filterSource && filterName)) {
+                void refreshObsSnapshot(true);
+            }
+        }
     }
 }
 
@@ -314,6 +435,44 @@ async function runAutoUpdateCheck(manual = false) {
     }
 }
 
+function TestObsButtonComponent() {
+    const [testing, setTesting] = React.useState(false);
+
+    async function onClick() {
+        if (testing) return;
+        if (!Native?.obsTestConnection) {
+            showToast({ text: "OBS WebSocket integration requires Discord Desktop (restart Discord if you just updated).", variant: "critical", duration: 6000 });
+            return;
+        }
+        setTesting(true);
+        try {
+            const res = await Native.obsTestConnection(getObsConfig());
+            if (res.ok) {
+                showToast({
+                    text: `Connected to OBS ${res.obsVersion} (WS ${res.wsVersion}) · Virtual Cam: ${res.virtualCamActive ? "ON" : "OFF"}`,
+                    variant: "success",
+                    duration: 5000
+                });
+                void refreshObsSnapshot(true);
+            } else {
+                showToast({
+                    text: `OBS connection failed: ${res.error ?? "unknown error"}`,
+                    variant: "critical",
+                    duration: 6000
+                });
+            }
+        } finally {
+            setTesting(false);
+        }
+    }
+
+    return React.createElement(
+        Button,
+        { onClick, disabled: testing },
+        testing ? "Testing OBS Connection..." : "Test OBS Connection"
+    );
+}
+
 function CheckForUpdatesComponent() {
     const [checking, setChecking] = React.useState(false);
 
@@ -433,6 +592,79 @@ const settings = definePluginSettings({
         description: "Adds a one-click local Camera Check preview button next to Mute and Deafen.",
         default: true
     },
+    obsEnabled: {
+        type: OptionType.BOOLEAN,
+        displayName: "Enable OBS WebSocket Integration",
+        description: "Connect to OBS Studio (Tools -> WebSocket Server Settings) for auto Virtual Camera, right-click scene/filter switching, and Mute/Deafen sync.",
+        default: false,
+        onChange: (val: boolean) => {
+            if (val) void refreshObsSnapshot(true);
+            else obsSnapshot = null;
+        }
+    },
+    obsHost: {
+        type: OptionType.STRING,
+        displayName: "OBS WebSocket Host",
+        description: "Localhost or private LAN IP running OBS WebSocket v5.",
+        default: "127.0.0.1",
+        placeholder: "127.0.0.1"
+    },
+    obsPort: {
+        type: OptionType.NUMBER,
+        displayName: "OBS WebSocket Port",
+        description: "OBS WebSocket port (default 4455).",
+        default: 4455,
+        min: 1,
+        max: 65535
+    },
+    obsPassword: {
+        type: OptionType.STRING,
+        displayName: "OBS WebSocket Password",
+        description: "Password from OBS -> Tools -> WebSocket Server Settings -> Show Connect Info (leave blank if auth is disabled).",
+        default: "",
+        placeholder: "Optional password"
+    },
+    obsTestButton: {
+        type: OptionType.COMPONENT,
+        component: TestObsButtonComponent
+    },
+    obsAutoVirtualCam: {
+        type: OptionType.BOOLEAN,
+        displayName: "OBS: Auto Start/Stop Virtual Camera",
+        description: "Automatically starts OBS Virtual Camera when your Discord camera turns on (only if OBS Virtual Camera is selected) and stops it when you turn off cam or leave.",
+        default: true
+    },
+    obsSyncTrigger: {
+        type: OptionType.SELECT,
+        displayName: "OBS: Mute / Deafen Sync Trigger",
+        description: "Automatically switch OBS scene or toggle an OBS filter when you mute or deafen in a Discord call.",
+        options: [
+            { label: "Off", value: "off", default: true },
+            { label: "On Deafen Only", value: "deafen" },
+            { label: "On Mute or Deafen", value: "mute_or_deafen" }
+        ]
+    },
+    obsMuteScene: {
+        type: OptionType.STRING,
+        displayName: "OBS: Mute / Deafen Scene (Optional)",
+        description: "OBS scene to switch to while muted/deafened (restores your previous scene when you unmute).",
+        default: "",
+        placeholder: "e.g. BRB"
+    },
+    obsMuteFilterSource: {
+        type: OptionType.STRING,
+        displayName: "OBS: Mute / Deafen Filter Source (Optional)",
+        description: "OBS source name that holds the filter below (e.g. Webcam).",
+        default: "",
+        placeholder: "e.g. Webcam"
+    },
+    obsMuteFilterName: {
+        type: OptionType.STRING,
+        displayName: "OBS: Mute / Deafen Filter Name (Optional)",
+        description: "OBS filter to enable while muted/deafened and disable on unmute (e.g. Blur).",
+        default: "",
+        placeholder: "e.g. Blur"
+    },
     autoUpdate: {
         type: OptionType.BOOLEAN,
         displayName: "Auto-Update on Discord Launch (Opt-In)",
@@ -458,7 +690,9 @@ const menuActions: WebcamProMenuActions = {
         fps: Number(settings.store.fps) === 60 ? 60 : 30,
         flipHorizontal: settings.store.flipHorizontal,
         flipVertical: settings.store.flipVertical,
-        showStatsOverlay: settings.store.showStatsOverlay
+        showStatsOverlay: settings.store.showStatsOverlay,
+        obsEnabled: settings.store.obsEnabled,
+        obsSnapshot
     }),
     toggleForceQuality: () => {
         settings.store.forceQuality = !settings.store.forceQuality;
@@ -484,7 +718,48 @@ const menuActions: WebcamProMenuActions = {
         settings.store.fps = fps;
         refreshActiveConnections();
     },
-    openCameraCheck: () => launchCameraCheckModal()
+    openCameraCheck: () => launchCameraCheckModal(),
+    obsRefresh: () => {
+        void refreshObsSnapshot(false);
+    },
+    obsToggleVirtualCam: () => {
+        if (!Native?.obsSetVirtualCam) return;
+        const next = !obsSnapshot?.virtualCamActive;
+        void Native.obsSetVirtualCam(getObsConfig(), next).then(res => {
+            if (res.ok) {
+                startedVirtualCamByPlugin = false;
+                showToast({ text: `OBS Virtual Camera turned ${next ? "ON" : "OFF"}.`, variant: "success" });
+                void refreshObsSnapshot(true);
+            } else {
+                showToast({ text: `OBS Virtual Camera error: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    obsSwitchScene: sceneName => {
+        if (!Native?.obsSwitchScene) return;
+        void Native.obsSwitchScene(getObsConfig(), sceneName).then(res => {
+            if (res.ok) {
+                showToast({ text: `Switched OBS scene to "${sceneName}".`, variant: "success" });
+                void refreshObsSnapshot(true);
+            } else {
+                showToast({ text: `OBS scene switch failed: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    obsToggleFilter: (sourceName, filterName, nextEnabled) => {
+        if (!Native?.obsSetFilter) return;
+        void Native.obsSetFilter(getObsConfig(), sourceName, filterName, nextEnabled).then(res => {
+            if (res.ok) {
+                showToast({
+                    text: `OBS filter "${filterName}" ${nextEnabled ? "enabled" : "disabled"}.`,
+                    variant: "success"
+                });
+                void refreshObsSnapshot(true);
+            } else {
+                showToast({ text: `OBS filter error: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    }
 };
 
 const CameraCheckPanelButton = createCameraCheckButton(
@@ -495,9 +770,13 @@ const CameraCheckPanelButton = createCameraCheckButton(
     () => launchCameraCheckModal()
 );
 
+function onVoiceOrMediaStoreChange() {
+    void handleDiscordVoiceStateChange();
+}
+
 export default definePlugin({
     name: "WebcamPro",
-    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping, live stats pill, and a pre-call Camera Check modal.",
+    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping, live stats pill, pre-call Camera Check, and optional OBS WebSocket v5 control.",
     authors: [{ name: "doughknee", id: 297795474868535298n }],
     settings,
 
@@ -534,9 +813,21 @@ export default definePlugin({
 
     start() {
         isRunning = true;
+        lastCamActiveInVoice = Boolean(SelectedChannelStore?.getVoiceChannelId?.() && MediaEngineStore?.isVideoEnabled?.());
+        lastMuteSyncActive = false;
+        startedVirtualCamByPlugin = false;
+        sceneBeforeMute = null;
+
         updatePreviewFlipCss();
         refreshActiveConnections();
         syncStatsPolling();
+
+        MediaEngineStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
+        SelectedChannelStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
+
+        if (settings.store.obsEnabled) {
+            void refreshObsSnapshot(true);
+        }
 
         if (settings.store.autoUpdate) {
             updateTimer = window.setTimeout(() => {
@@ -548,9 +839,10 @@ export default definePlugin({
         (window as unknown as Record<string, unknown>).__webcamPro = {
             getStatus: () => ({
                 running: isRunning,
-                settings: { ...settings.store },
+                settings: { ...settings.store, obsPassword: settings.store.obsPassword ? "***" : "" },
                 activeConnections: activeConnections.size,
-                lastAppliedQuality
+                lastAppliedQuality,
+                obsConnected: Boolean(obsSnapshot?.ok)
             })
         };
     },
@@ -565,6 +857,11 @@ export default definePlugin({
             window.clearTimeout(reloadTimer);
             reloadTimer = null;
         }
+        MediaEngineStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
+        SelectedChannelStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
+        obsSnapshot = null;
+        startedVirtualCamByPlugin = false;
+        sceneBeforeMute = null;
         syncStatsPolling();
         updatePreviewFlipCss();
         refreshActiveConnections();

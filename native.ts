@@ -11,6 +11,18 @@ import os from "os";
 import path from "path";
 import { promisify } from "util";
 
+import {
+    ObsActionResult,
+    ObsConfig,
+    obsGetSnapshot as runObsGetSnapshot,
+    obsSetFilter as runObsSetFilter,
+    obsSetVirtualCam as runObsSetVirtualCam,
+    ObsSnapshot,
+    obsSwitchScene as runObsSwitchScene,
+    obsTestConnection as runObsTestConnection,
+    ObsTestResult
+} from "./obsClient";
+
 const execFileAsync = promisify(execFile);
 
 const ALLOWED_ORIGIN_RE = /^(?:https:\/\/github\.com\/|git@github\.com:)doughknee\/vencord-webcam-pro(?:\.git)?$/i;
@@ -210,4 +222,30 @@ export async function checkAndUpdate(_event: IpcMainInvokeEvent): Promise<Update
         });
     }
     return inFlight;
+}
+
+export async function obsTestConnection(_event: IpcMainInvokeEvent, cfg: ObsConfig): Promise<ObsTestResult> {
+    return runObsTestConnection(cfg);
+}
+
+export async function obsSetVirtualCam(_event: IpcMainInvokeEvent, cfg: ObsConfig, active: boolean): Promise<ObsActionResult> {
+    return runObsSetVirtualCam(cfg, active);
+}
+
+export async function obsGetSnapshot(_event: IpcMainInvokeEvent, cfg: ObsConfig): Promise<ObsSnapshot> {
+    return runObsGetSnapshot(cfg);
+}
+
+export async function obsSwitchScene(_event: IpcMainInvokeEvent, cfg: ObsConfig, sceneName: string): Promise<ObsActionResult> {
+    return runObsSwitchScene(cfg, sceneName);
+}
+
+export async function obsSetFilter(
+    _event: IpcMainInvokeEvent,
+    cfg: ObsConfig,
+    sourceName: string,
+    filterName: string,
+    enabled: boolean
+): Promise<ObsActionResult> {
+    return runObsSetFilter(cfg, sourceName, filterName, enabled);
 }
