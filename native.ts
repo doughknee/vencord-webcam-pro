@@ -12,6 +12,14 @@ import path from "path";
 import { promisify } from "util";
 
 import {
+    AmaranConfig,
+    amaranGetStatus as runAmaranGetStatus,
+    amaranSetBrightness as runAmaranSetBrightness,
+    amaranSetPower as runAmaranSetPower,
+    amaranSetState as runAmaranSetState,
+    AmaranStatusResult
+} from "./amaranClient";
+import {
     ObsActionResult,
     ObsConfig,
     obsGetLiveStatus as runObsGetLiveStatus,
@@ -24,6 +32,7 @@ import {
     obsSetSceneItemEnabled as runObsSetSceneItemEnabled,
     obsSetVirtualCam as runObsSetVirtualCam,
     ObsSnapshot,
+    obsSwitchCollection as runObsSwitchCollection,
     obsSwitchScene as runObsSwitchScene,
     obsTestConnection as runObsTestConnection,
     ObsTestResult,
@@ -186,7 +195,7 @@ async function runUpdateTransaction(): Promise<UpdateCheckResult> {
                 .catch(() => "native.ts");
             nativeChanged = changedFiles.split(/\r?\n/).some(f => {
                 const name = f.trim();
-                return name === "native.ts" || name === "obsClient.ts";
+                return name === "native.ts" || name === "obsClient.ts" || name === "amaranClient.ts";
             });
 
             // Fast-forward only to the exact verified SHA
@@ -296,6 +305,26 @@ export async function obsSetInputMute(
     return runObsSetInputMute(cfg, inputName, muted);
 }
 
-export async function obsLaunchMinimized(_event: IpcMainInvokeEvent): Promise<ObsActionResult> {
-    return runObsLaunchMinimized();
+export async function obsSwitchCollection(_event: IpcMainInvokeEvent, cfg: ObsConfig, collectionName: string): Promise<ObsActionResult> {
+    return runObsSwitchCollection(cfg, collectionName);
+}
+
+export async function obsLaunchMinimized(_event: IpcMainInvokeEvent, collection?: string, scene?: string): Promise<ObsActionResult> {
+    return runObsLaunchMinimized(collection, scene);
+}
+
+export async function amaranGetStatus(_event: IpcMainInvokeEvent, cfg: AmaranConfig, refresh = false): Promise<AmaranStatusResult> {
+    return runAmaranGetStatus(cfg, refresh);
+}
+
+export async function amaranSetPower(_event: IpcMainInvokeEvent, cfg: AmaranConfig, on: boolean): Promise<AmaranStatusResult> {
+    return runAmaranSetPower(cfg, on);
+}
+
+export async function amaranSetBrightness(_event: IpcMainInvokeEvent, cfg: AmaranConfig, percent: number): Promise<AmaranStatusResult> {
+    return runAmaranSetBrightness(cfg, percent);
+}
+
+export async function amaranSetState(_event: IpcMainInvokeEvent, cfg: AmaranConfig, on: boolean, percent?: number): Promise<AmaranStatusResult> {
+    return runAmaranSetState(cfg, on, percent);
 }

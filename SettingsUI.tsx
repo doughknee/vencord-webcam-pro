@@ -7,7 +7,18 @@
 import { Button } from "@components/Button";
 import { React, showToast, useEffect, useState } from "@webpack/common";
 
-import type { ObsSnapshot, ObsTestResult } from "./obsClient";
+import type { AmaranStatusResult } from "./amaranClient";
+import type { ObsFilterInfo, ObsSnapshot, ObsTestResult } from "./obsClient";
+
+const HELPER_SCENE_RE = /^(\[(base|kit|helper|audio|ref)\]|_base\b)/i;
+
+export function isHelperScene(sceneName: string): boolean {
+    return HELPER_SCENE_RE.test(sceneName.trim());
+}
+
+export function formatFilterLabel(f: ObsFilterInfo): string {
+    return f.viaScene ? `${f.viaScene} -> ${f.sourceName}: ${f.filterName}` : `${f.sourceName}: ${f.filterName}`;
+}
 
 export function makeSectionHeader(title: string, subtitle?: string) {
     return function WebcamProSectionHeader() {
@@ -51,14 +62,23 @@ export interface ObsPickersProps {
     refreshSnapshot: () => Promise<ObsSnapshot | null>;
     testConnection: () => Promise<ObsTestResult | null>;
     getValues: () => {
+        landingCollection: string;
+        landingScene: string;
         muteScene: string;
         muteFilterSource: string;
         muteFilterName: string;
         micSyncInput: string;
+        hideHelperScenes: boolean;
     };
+    setLandingCollection: (val: string) => void;
+    setLandingScene: (val: string) => void;
     setMuteScene: (val: string) => void;
     setMuteFilter: (source: string, filter: string) => void;
     setMicSyncInput: (val: string) => void;
+}
+
+export interface AmaranStatusPanelProps {
+    getStatus: (refresh: boolean) => Promise<AmaranStatusResult | null>;
 }
 
 const selectStyle: React.CSSProperties = {
@@ -91,6 +111,8 @@ export function createObsPickersComponent(props: ObsPickersProps) {
         const [snap, setSnap] = useState<ObsSnapshot | null>(() => props.getSnapshot());
         const [testing, setTesting] = useState(false);
         const [refreshing, setRefreshing] = useState(false);
+        const [landingCollection, setLandingCollection] = useState(init.landingCollection);
+        const [landingScene, setLandingScene] = useState(init.landingScene);
         const [muteScene, setMuteScene] = useState(init.muteScene);
         const [muteFilterKey, setMuteFilterKey] = useState(
             init.muteFilterSource && init.muteFilterName
@@ -139,7 +161,10 @@ export function createObsPickersComponent(props: ObsPickersProps) {
                 const fresh = await props.refreshSnapshot();
                 setSnap(fresh);
                 if (fresh?.ok) {
-                    showToast({ text: `Loaded ${fresh.scenes?.length ?? 0} scenes, ${fresh.filters?.length ?? 0} filters, ${fresh.audioInputs?.length ?? 0} audio inputs.`, variant: "success" });
+                    showToast({
+                        text: `Loaded ${fresh.collections?.length ?? 0} collections, ${fresh.scenes?.length ?? 0} scenes, ${fresh.filters?.length ?? 0} filters.`,
+                        variant: "success"
+                    });
                 } else {
                     showToast({ text: `OBS offline: ${fresh?.error ?? "could not connect"}`, variant: "critical" });
                 }
@@ -148,17 +173,32 @@ export function createObsPickersComponent(props: ObsPickersProps) {
             }
         }
 
-        const scenes = snap?.ok ? (snap.scenes ?? []) : [];
+        const currentVals = props.getValues();
+        const collections = snap?.ok ? (snap.collections ?? []) : [];
+        const rawScenes = snap?.ok ? (snap.scenes ?? []) : [];
+        const scenes = currentVals.hideHelperScenes
+            ? rawScenes.filter(s => !isHelperScene(s))
+            : rawScenes;
         const filters = snap?.ok ? (snap.filters ?? []) : [];
         const audioInputs = snap?.ok ? (snap.audioInputs ?? []) : [];
 
-        const sceneOptions = muteScene && !scenes.includes(muteScene) ? [muteScene, ...scenes] : scenes;
+        const collectionOptions = landingCollection && !collections.includes(landingCollection)
+            ? [landingCollection, ...collections]
+            : collections;
+        const landingSceneOptions = landingScene && !scenes.includes(landingScene)
+            ? [landingScene, ...scenes]
+            : scenes;
+        const muteSceneOptions = muteScene && !scenes.includes(muteScene)
+            ? [muteScene, ...scenes]
+            : scenes;
         const filterEntries = filters.map(f => ({
             key: `${f.sourceName}::${f.filterName}`,
-            label: `${f.sourceName}: ${f.filterName}`
+            label: formatFilterLabel(f)
         }));
         if (muteFilterKey && !filterEntries.some(e => e.key === muteFilterKey)) {
-            const [s, f] = muteFilterKey.split("::");
+            const idx = muteFilterKey.indexOf("::");
+            const s = idx >= 0 ? muteFilterKey.slice(0, idx) : muteFilterKey;
+            const f = idx >= 0 ? muteFilterKey.slice(idx + 2) : "";
             filterEntries.unshift({ key: muteFilterKey, label: `${s}: ${f} (saved)` });
         }
         const audioOptions = micInput && !audioInputs.includes(micInput) ? [micInput, ...audioInputs] : audioInputs;
@@ -191,9 +231,47 @@ export function createObsPickersComponent(props: ObsPickersProps) {
                         }}
                     >
                         {snap?.ok
-                            ? `Connected · ${scenes.length} scenes`
+                            ? `Connected · ${snap.currentCollection || `${scenes.length} scenes`}`
                             : "OBS Offline"}
                     </span>
+                </div>
+
+                <div>
+                    <div style={labelStyle}>Call Guard: Landing Scene Collection</div>
+                    <div style={hintStyle}>Preferred OBS Scene Collection for Discord calls (also passed to --collection on auto-launch; blocked while recording/live).</div>
+                    <select
+                        aria-label="Landing OBS Scene Collection"
+                        value={landingCollection}
+                        onChange={e => {
+                            setLandingCollection(e.target.value);
+                            props.setLandingCollection(e.target.value);
+                        }}
+                        style={selectStyle}
+                    >
+                        <option value="">None (Keep current collection)</option>
+                        {collectionOptions.map(c => (
+                            <option key={c} value={c}>{c}</option>
+                        ))}
+                    </select>
+                </div>
+
+                <div>
+                    <div style={labelStyle}>Call Guard: Landing Scene</div>
+                    <div style={hintStyle}>Safe scene to land on when turning on your camera in Discord (e.g. 1. Full Cam).</div>
+                    <select
+                        aria-label="Landing OBS Scene"
+                        value={landingScene}
+                        onChange={e => {
+                            setLandingScene(e.target.value);
+                            props.setLandingScene(e.target.value);
+                        }}
+                        style={selectStyle}
+                    >
+                        <option value="">None (Keep current scene)</option>
+                        {landingSceneOptions.map(s => (
+                            <option key={s} value={s}>{s}</option>
+                        ))}
+                    </select>
                 </div>
 
                 <div>
@@ -209,7 +287,7 @@ export function createObsPickersComponent(props: ObsPickersProps) {
                         style={selectStyle}
                     >
                         <option value="">None (Don&apos;t switch scenes)</option>
-                        {sceneOptions.map(s => (
+                        {muteSceneOptions.map(s => (
                             <option key={s} value={s}>{s}</option>
                         ))}
                     </select>
@@ -217,7 +295,7 @@ export function createObsPickersComponent(props: ObsPickersProps) {
 
                 <div>
                     <div style={labelStyle}>Mute / Deafen Source Filter</div>
-                    <div style={hintStyle}>Enable this OBS filter while muted/deafened and disable it when you unmute.</div>
+                    <div style={hintStyle}>Enable this OBS filter while muted/deafened and disable it when you unmute (includes nested [BASE] sources).</div>
                     <select
                         aria-label="Mute or Deafen OBS Filter"
                         value={muteFilterKey}
@@ -258,6 +336,78 @@ export function createObsPickersComponent(props: ObsPickersProps) {
                         ))}
                     </select>
                 </div>
+            </div>
+        );
+    };
+}
+
+export function createAmaranStatusComponent(props: AmaranStatusPanelProps) {
+    return function AmaranStatusPanel() {
+        const [status, setStatus] = useState<AmaranStatusResult | null>(null);
+        const [testing, setTesting] = useState(false);
+
+        useEffect(() => {
+            let cancelled = false;
+            void props.getStatus(false).then(res => {
+                if (!cancelled) setStatus(res);
+            });
+            return () => { cancelled = true; };
+        }, []);
+
+        async function onTest() {
+            if (testing) return;
+            setTesting(true);
+            try {
+                const res = await props.getStatus(true);
+                setStatus(res);
+                if (!res) {
+                    showToast({ text: "Restart Discord once to load Keylight native support.", variant: "critical", duration: 6000 });
+                } else if (res.ok && res.connected) {
+                    showToast({
+                        text: `Connected to ${res.name ?? "Amaran"} · ${res.on ? `ON (${res.percent ?? 0}%)` : "OFF"}`,
+                        variant: "success"
+                    });
+                } else {
+                    showToast({ text: `Amaran offline: ${res.error ?? "daemon reachable but light disconnected"}`, variant: "critical" });
+                }
+            } finally {
+                setTesting(false);
+            }
+        }
+
+        const connected = Boolean(status?.ok && status?.connected);
+        const statusLabel = connected
+            ? `${status?.name ?? "Keylight"} · ${status?.on ? `ON ${status.percent ?? 0}%` : "OFF"}`
+            : status?.ok
+                ? "Daemon running (Light disconnected)"
+                : "Daemon offline";
+
+        return (
+            <div
+                style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    padding: 10,
+                    borderRadius: 8,
+                    background: "var(--background-secondary, rgba(0,0,0,0.18))",
+                    border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))"
+                }}
+            >
+                <Button size="small" onClick={onTest} disabled={testing}>
+                    {testing ? "Checking..." : "Test Keylight Connection"}
+                </Button>
+                <span
+                    style={{
+                        marginLeft: "auto",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        color: connected ? "#23a55a" : "var(--text-muted, #949ba4)"
+                    }}
+                >
+                    {statusLabel}
+                </span>
             </div>
         );
     };

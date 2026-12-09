@@ -9,6 +9,14 @@ import { Flex } from "@components/Flex";
 import { RenderModalProps } from "@vencord/discord-types";
 import { Modal, openModal, React, useEffect, useRef, useState } from "@webpack/common";
 
+import type { AmaranStatusResult } from "./amaranClient";
+
+export interface CameraCheckAmaranBridge {
+    getStatus: () => Promise<AmaranStatusResult | null>;
+    setPower: (on: boolean) => Promise<AmaranStatusResult | null>;
+    setBrightness: (percent: number) => Promise<AmaranStatusResult | null>;
+}
+
 export interface CameraCheckOptions {
     getSettings: () => {
         resolution: string;
@@ -21,6 +29,7 @@ export interface CameraCheckOptions {
     onChangeResolution: (res: string) => void;
     onChangeFps: (fps: number) => void;
     getDiscordSelectedCameraName?: () => string | null;
+    amaran?: CameraCheckAmaranBridge;
 }
 
 function getPreviewTransform(flipHorizontal: boolean, flipVertical: boolean): string {
@@ -51,8 +60,25 @@ function CameraCheckDialog({ modalProps, opts }: { modalProps: RenderModalProps;
     const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
     const [actualInfo, setActualInfo] = useState<string>("Starting camera...");
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [amaranStatus, setAmaranStatus] = useState<AmaranStatusResult | null>(null);
+    const [amaranSlider, setAmaranSlider] = useState<number>(35);
+    const [amaranBusy, setAmaranBusy] = useState(false);
 
     const videoRef = useRef<HTMLVideoElement | null>(null);
+
+    // Fetch read-only Amaran keylight status when enabled (never turns the light on automatically here)
+    useEffect(() => {
+        if (!opts.amaran) return;
+        let cancelled = false;
+        void opts.amaran.getStatus().then(res => {
+            if (cancelled || !res) return;
+            setAmaranStatus(res);
+            if (typeof res.percent === "number") {
+                setAmaranSlider(Math.max(5, Math.min(100, Math.round(res.percent))));
+            }
+        });
+        return () => { cancelled = true; };
+    }, []);
 
     // Enumerate video input devices once on open before starting the stream (prevents double camera open)
     useEffect(() => {
@@ -301,6 +327,97 @@ function CameraCheckDialog({ modalProps, opts }: { modalProps: RenderModalProps;
                         {flipV ? "Flipped Vertically: ON" : "Flip Vertically"}
                     </Button>
                 </div>
+
+                {opts.amaran && (
+                    <div
+                        style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 10,
+                            padding: "8px 10px",
+                            borderRadius: 6,
+                            background: "var(--background-secondary, rgba(0,0,0,0.2))",
+                            border: "1px solid var(--border-subtle, rgba(255,255,255,0.08))"
+                        }}
+                    >
+                        {amaranStatus?.ok && amaranStatus?.connected ? (
+                            <>
+                                <Button
+                                    size="small"
+                                    variant={amaranStatus.on ? "primary" : "secondary"}
+                                    disabled={amaranBusy}
+                                    onClick={async () => {
+                                        if (!opts.amaran || amaranBusy) return;
+                                        setAmaranBusy(true);
+                                        try {
+                                            const next = await opts.amaran.setPower(!amaranStatus.on);
+                                            if (next) {
+                                                setAmaranStatus(next);
+                                                if (typeof next.percent === "number") {
+                                                    setAmaranSlider(Math.max(5, Math.min(100, Math.round(next.percent))));
+                                                }
+                                            }
+                                        } finally {
+                                            setAmaranBusy(false);
+                                        }
+                                    }}
+                                >
+                                    {amaranStatus.on ? "Keylight: ON" : "Keylight: OFF"}
+                                </Button>
+                                <input
+                                    type="range"
+                                    aria-label="Keylight Brightness"
+                                    min={5}
+                                    max={100}
+                                    step={1}
+                                    value={amaranSlider}
+                                    disabled={amaranBusy}
+                                    onChange={e => setAmaranSlider(Number(e.target.value))}
+                                    onPointerUp={async e => {
+                                        const val = Number((e.target as HTMLInputElement).value);
+                                        if (!opts.amaran || amaranBusy) return;
+                                        setAmaranBusy(true);
+                                        try {
+                                            const next = await opts.amaran.setBrightness(val);
+                                            if (next) setAmaranStatus(next);
+                                        } finally {
+                                            setAmaranBusy(false);
+                                        }
+                                    }}
+                                    onKeyUp={async e => {
+                                        if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
+                                        const val = Number((e.target as HTMLInputElement).value);
+                                        if (!opts.amaran || amaranBusy) return;
+                                        setAmaranBusy(true);
+                                        try {
+                                            const next = await opts.amaran.setBrightness(val);
+                                            if (next) setAmaranStatus(next);
+                                        } finally {
+                                            setAmaranBusy(false);
+                                        }
+                                    }}
+                                    style={{ flex: 1, minWidth: 120, cursor: "pointer" }}
+                                />
+                                <span
+                                    style={{
+                                        minWidth: 36,
+                                        textAlign: "right",
+                                        fontSize: 12,
+                                        fontFamily: "var(--font-code, monospace)",
+                                        fontVariantNumeric: "tabular-nums",
+                                        color: "var(--text-normal, #f2f3f5)"
+                                    }}
+                                >
+                                    {amaranSlider}%
+                                </span>
+                            </>
+                        ) : (
+                            <span style={{ fontSize: 12, color: "var(--text-muted, #949ba4)" }}>
+                                Keylight offline ({amaranStatus?.error ?? "amaran-pc not reachable"})
+                            </span>
+                        )}
+                    </div>
+                )}
             </Flex>
         </Modal>
     );

@@ -9,7 +9,9 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { findComponentByCodeLazy } from "@webpack";
 import { Menu, Popout, React, useEffect, useRef, UserStore, useState } from "@webpack/common";
 
+import type { AmaranStatusResult } from "./amaranClient";
 import type { ObsLiveStatus, ObsSnapshot } from "./obsClient";
+import { formatFilterLabel, isHelperScene } from "./SettingsUI";
 
 export interface WebcamProMenuActions {
     getState: () => {
@@ -22,8 +24,13 @@ export interface WebcamProMenuActions {
         showVideoButtonMenu: boolean;
         obsEnabled: boolean;
         obsRecordingIndicator: boolean;
+        obsHideHelperScenes: boolean;
+        obsLandingCollection: string;
+        obsLandingScene: string;
         obsSnapshot: ObsSnapshot | null;
         obsLiveStatus: ObsLiveStatus | null;
+        amaranEnabled: boolean;
+        amaranStatus: AmaranStatusResult | null;
     };
     subscribeLiveIndicator: (cb: () => void) => () => void;
     toggleForceQuality: () => void;
@@ -40,19 +47,38 @@ export interface WebcamProMenuActions {
     obsToggleRecord: (onUpdated?: () => void) => void;
     obsToggleRecordPause: (onUpdated?: () => void) => void;
     obsSaveReplay: (onUpdated?: () => void) => void;
+    obsSwitchCollection: (collectionName: string, onUpdated?: () => void) => void;
+    obsApplyLandingPreset: (onUpdated?: () => void) => void;
     obsSwitchScene: (sceneName: string, onUpdated?: () => void) => void;
     obsToggleSceneItem: (sceneName: string, sceneItemId: number, sourceName: string, nextEnabled: boolean, onUpdated?: () => void) => void;
     obsToggleFilter: (sourceName: string, filterName: string, nextEnabled: boolean, onUpdated?: () => void) => void;
+    amaranRefresh: (onUpdated?: () => void) => void;
+    amaranTogglePower: (onUpdated?: () => void) => void;
+    amaranSetPreset: (percent: number, onUpdated?: () => void) => void;
 }
 
 const PanelButton = findComponentByCodeLazy(".GREEN,positionKeyStemOverride:");
 
-function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null, rerender?: () => void) {
+function buildObsSubmenu(
+    actions: WebcamProMenuActions,
+    snap: ObsSnapshot | null,
+    hideHelperScenes: boolean,
+    landingCollection: string,
+    landingScene: string,
+    rerender?: () => void
+) {
     const connected = Boolean(snap?.ok);
-    const scenes = snap?.scenes ?? [];
+    const collections = snap?.collections ?? [];
+    const currentCollection = snap?.currentCollection ?? "";
+    const currentScene = snap?.currentScene ?? "";
+    const rawScenes = snap?.scenes ?? [];
+    const scenes = hideHelperScenes
+        ? rawScenes.filter(s => !isHelperScene(s) || s === currentScene)
+        : rawScenes;
     const sceneItems = snap?.sceneItems ?? [];
     const filters = snap?.filters ?? [];
-    const currentScene = snap?.currentScene ?? "";
+    const isBusyLive = Boolean(snap?.recording || snap?.streaming);
+    const hasLanding = Boolean(landingCollection || landingScene);
 
     return (
         <Menu.MenuItem id="webcam-pro-obs" label="OBS Studio">
@@ -83,6 +109,30 @@ function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null
                         action={() => actions.obsSaveReplay(rerender)}
                     />
                     <Menu.MenuSeparator />
+                    {hasLanding && (
+                        <Menu.MenuItem
+                            id="webcam-pro-obs-landing"
+                            label={isBusyLive ? "Apply Call Preset (Locked: Rec/Live)" : "Apply Call Guard Preset"}
+                            disabled={isBusyLive}
+                            action={() => actions.obsApplyLandingPreset(rerender)}
+                        />
+                    )}
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-collections"
+                        label={`Collection${currentCollection ? ` (${currentCollection})` : ""}${isBusyLive ? " · Locked" : ""}`}
+                        disabled={collections.length === 0 || isBusyLive}
+                    >
+                        {collections.map(coll => (
+                            <Menu.MenuRadioItem
+                                key={coll}
+                                id={`webcam-pro-obs-coll-${coll}`}
+                                group="webcam-pro-obs-collection"
+                                label={coll}
+                                checked={currentCollection === coll}
+                                action={() => actions.obsSwitchCollection(coll, rerender)}
+                            />
+                        ))}
+                    </Menu.MenuItem>
                     <Menu.MenuItem
                         id="webcam-pro-obs-scenes"
                         label={`Scene${currentScene ? ` (${currentScene})` : ""}`}
@@ -123,7 +173,7 @@ function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null
                             <Menu.MenuCheckboxItem
                                 key={`${f.sourceName}::${f.filterName}`}
                                 id={`webcam-pro-obs-filter-${f.sourceName}-${f.filterName}`}
-                                label={`${f.sourceName}: ${f.filterName}`}
+                                label={formatFilterLabel(f)}
                                 checked={f.filterEnabled}
                                 action={() => actions.obsToggleFilter(f.sourceName, f.filterName, !f.filterEnabled, rerender)}
                             />
@@ -149,6 +199,53 @@ function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null
                         action={() => actions.obsRefresh(rerender)}
                     />
                 </>
+            )}
+        </Menu.MenuItem>
+    );
+}
+
+function buildAmaranSubmenu(actions: WebcamProMenuActions, status: AmaranStatusResult | null, rerender?: () => void) {
+    const connected = Boolean(status?.ok && status?.connected);
+    const isOn = Boolean(status?.on);
+    const pct = typeof status?.percent === "number" ? status.percent : null;
+    const label = connected
+        ? `Keylight (${isOn ? `ON${pct !== null ? ` · ${pct}%` : ""}` : "Off"})`
+        : "Keylight (Offline)";
+
+    return (
+        <Menu.MenuItem id="webcam-pro-amaran" label={label}>
+            {connected ? (
+                <>
+                    <Menu.MenuCheckboxItem
+                        id="webcam-pro-amaran-power"
+                        label={isOn ? "Power (ON)" : "Power (OFF)"}
+                        checked={isOn}
+                        action={() => actions.amaranTogglePower(rerender)}
+                    />
+                    <Menu.MenuSeparator />
+                    {[20, 35, 50, 75, 100].map(val => (
+                        <Menu.MenuRadioItem
+                            key={val}
+                            id={`webcam-pro-amaran-pct-${val}`}
+                            group="webcam-pro-amaran-pct"
+                            label={`${val}% Brightness`}
+                            checked={isOn && pct !== null && Math.abs(pct - val) <= 2}
+                            action={() => actions.amaranSetPreset(val, rerender)}
+                        />
+                    ))}
+                    <Menu.MenuSeparator />
+                    <Menu.MenuItem
+                        id="webcam-pro-amaran-refresh"
+                        label="Refresh Keylight Status"
+                        action={() => actions.amaranRefresh(rerender)}
+                    />
+                </>
+            ) : (
+                <Menu.MenuItem
+                    id="webcam-pro-amaran-retry"
+                    label="Retry Keylight Connection"
+                    action={() => actions.amaranRefresh(rerender)}
+                />
             )}
         </Menu.MenuItem>
     );
@@ -227,10 +324,18 @@ function buildQuickMenuItems(actions: WebcamProMenuActions, closeMenu?: () => vo
                     />
                 ))}
             </Menu.MenuItem>
-            {state.obsEnabled && (
+            {(state.obsEnabled || state.amaranEnabled) && (
                 <>
                     <Menu.MenuSeparator />
-                    {buildObsSubmenu(actions, state.obsSnapshot, rerender)}
+                    {state.obsEnabled && buildObsSubmenu(
+                        actions,
+                        state.obsSnapshot,
+                        state.obsHideHelperScenes,
+                        state.obsLandingCollection,
+                        state.obsLandingScene,
+                        rerender
+                    )}
+                    {state.amaranEnabled && buildAmaranSubmenu(actions, state.amaranStatus, rerender)}
                 </>
             )}
             <Menu.MenuSeparator />
@@ -251,9 +356,9 @@ function PanelQuickMenu({ actions, onClose }: { actions: WebcamProMenuActions; o
     const rerender = () => setTick(t => t + 1);
 
     useEffect(() => {
-        if (actions.getState().obsEnabled) {
-            actions.obsRefresh(rerender);
-        }
+        const st = actions.getState();
+        if (st.obsEnabled) actions.obsRefresh(rerender);
+        if (st.amaranEnabled) actions.amaranRefresh(rerender);
     }, []);
 
     return (
@@ -335,9 +440,9 @@ export function createQuickAccessButton(
 }
 
 function buildWebcamProSubmenu(actions: WebcamProMenuActions) {
-    if (actions.getState().obsEnabled) {
-        actions.obsRefresh();
-    }
+    const st = actions.getState();
+    if (st.obsEnabled) actions.obsRefresh();
+    if (st.amaranEnabled) actions.amaranRefresh();
 
     return (
         <Menu.MenuGroup key="webcam-pro-group">

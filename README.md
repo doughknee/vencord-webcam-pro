@@ -21,9 +21,15 @@ Enable **OBS WebSocket Integration** in plugin settings (requires OBS Studio 28+
 - **Auto Start/Stop OBS Virtual Camera** (+ optional **Auto-Launch OBS Minimized** if OBS isn't running yet).
 - **Live Red / Amber Status Dot** on the bottom-panel button whenever OBS is recording or streaming, plus **Start/Stop/Pause Recording** in the quick menu.
 - **Save Replay Clip** from the quick menu — copies the saved clip path to your clipboard and optionally reveals it in File Explorer.
-- **Live Scene, Source Visibility & Filter Controls** directly in the quick menu.
-- **Live OBS Dropdown Pickers in Settings** for Mute/Deafen Scene, Mute/Deafen Source Filter, and OBS Mic Mute Sync.
-- **Auto-Enable Discord Streamer Mode** when OBS goes live (opt-in, off by default).
+- **Live Scene Collection, Scene, Source Visibility & Nested Filter Controls:** Recursively surfaces filters inside nested `[BASE]` / `[KIT]` scenes (e.g. `[BASE] DSLR -> DSLR Camera: Sharpen`) and hides utility `[BASE]` / `[KIT]` scenes from scene switchers by default.
+- **Client Call Guard (Landing Collection & Scene):** Optional Warn or Auto-Switch guardrail on cam-on (+ passes `--collection` / `--scene` on auto-launch) so you never enter a call on the wrong OBS Scene Collection. Collection switches are strictly blocked while OBS is recording or streaming.
+- **Live OBS Dropdown Pickers in Settings** for Landing Collection/Scene, Mute/Deafen Scene, Mute/Deafen Source Filter, and OBS Mic Mute Sync.
+- **Auto-Enable Discord Streamer Mode** when OBS goes live (opt-in, off by default; fails closed on transient disconnects).
+
+### Local Keylight Control (Opt-In — Amaran / Local HTTP)
+Enable **Local Amaran Keylight Control** in plugin settings (off by default; talks strictly to `127.0.0.1`):
+- **Auto-Keylight on Cam-On / Cam-Off:** Turns your keylight on at your call preset when Discord camera starts (if currently off), and turns it off on cam-off only if WebcamPro turned it on **and** OBS isn't recording/streaming.
+- **Quick Brightness Presets & Camera Check Dimmer:** Toggle power or pick presets from the quick menu, or adjust brightness live while previewing in **Camera Check** (commits on release).
 
 ### Updates
 - **Opt-In Auto-Updates & One-Click Update Check:** Off by default for security transparency. Enable **Auto-Update on Discord Launch** in plugin settings (or pass `-AutoUpdate` / `AUTO_UPDATE=1` on install) for silent background fast-forward updates on launch, or click **Check for Updates Now** anytime.

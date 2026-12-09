@@ -21,6 +21,7 @@ import {
     StreamerModeStore
 } from "@webpack/common";
 
+import type { AmaranConfig, AmaranStatusResult } from "./amaranClient";
 import { openCameraCheckModal } from "./CameraCheckModal";
 import {
     createQuickAccessButton,
@@ -29,7 +30,7 @@ import {
     WebcamProMenuActions
 } from "./ContextMenu";
 import type { ObsConfig, ObsLiveStatus, ObsSnapshot } from "./obsClient";
-import { createObsPickersComponent, makeSectionHeader } from "./SettingsUI";
+import { createAmaranStatusComponent, createObsPickersComponent, makeSectionHeader } from "./SettingsUI";
 import { clearStatsHud, StatsConnectionLike, updateStatsHud } from "./StatsHud";
 
 const logger = new Logger("WebcamPro");
@@ -85,7 +86,7 @@ let reloadTimer: number | null = null;
 let statsInterval: number | null = null;
 let statsTickInFlight = false;
 
-// OBS runtime state
+// OBS & Amaran runtime state
 let obsSnapshot: ObsSnapshot | null = null;
 let obsLiveStatus: ObsLiveStatus | null = null;
 let obsRefreshInFlight = false;
@@ -98,6 +99,17 @@ let lastDiscordSelfMute: boolean | null = null;
 let startedVirtualCamByPlugin = false;
 let streamerModeEnabledByPlugin = false;
 let sceneBeforeMute: string | null = null;
+let camTransitionSeq = 0;
+
+let amaranStatus: AmaranStatusResult | null = null;
+let amaranRefreshInFlight = false;
+let lastAmaranRefreshMs = 0;
+let turnedOnAmaranByPlugin = false;
+let voiceSyncRunning = false;
+let voiceSyncPending = false;
+let amaranSyncRunning = false;
+let amaranSyncPending = false;
+let lastObsAutoLaunchMs = 0;
 
 function notifyLiveIndicatorListeners() {
     for (const cb of liveIndicatorListeners) {
@@ -265,6 +277,100 @@ function getObsConfig(): ObsConfig {
     };
 }
 
+function getAmaranConfig(): AmaranConfig {
+    return {
+        port: Number(settings.store.amaranPort) || 7779
+    };
+}
+
+async function refreshAmaranStatus(force = false): Promise<AmaranStatusResult | null> {
+    if (!isRunning || !settings.store.amaranEnabled || !Native?.amaranGetStatus) return null;
+    const now = Date.now();
+    if (!force && (amaranRefreshInFlight || now - lastAmaranRefreshMs < 2000)) {
+        return amaranStatus;
+    }
+
+    amaranRefreshInFlight = true;
+    lastAmaranRefreshMs = now;
+    try {
+        const res = await Native.amaranGetStatus(getAmaranConfig(), force);
+        amaranStatus = res;
+        return res;
+    } catch (err) {
+        amaranStatus = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        return amaranStatus;
+    } finally {
+        amaranRefreshInFlight = false;
+    }
+}
+
+async function applyObsLandingPreset(mode: "auto" | "warn", expectedSeq?: number): Promise<boolean> {
+    if (!isRunning || !settings.store.obsEnabled || !Native) return false;
+    const targetColl = (settings.store.obsLandingCollection ?? "").trim();
+    const targetScene = (settings.store.obsLandingScene ?? "").trim();
+    if (!targetColl && !targetScene) return false;
+
+    const cfg = getObsConfig();
+    const snap = await refreshObsSnapshot(true);
+    if (!snap?.ok) return false;
+    if (expectedSeq !== undefined && expectedSeq !== camTransitionSeq) return false;
+
+    const collMismatch = Boolean(targetColl && snap.currentCollection && snap.currentCollection !== targetColl);
+    const sceneMismatch = Boolean(targetScene && snap.currentScene && snap.currentScene !== targetScene);
+    if (!collMismatch && !sceneMismatch) return false;
+
+    if (snap.recording || snap.streaming) {
+        if (collMismatch) {
+            showToast({
+                text: `OBS is ${snap.streaming ? "live" : "recording"} on "${snap.currentCollection}" - Call Guard skipped collection switch.`,
+                variant: "default",
+                duration: 5000
+            });
+        }
+        return false;
+    }
+
+    if (mode === "warn") {
+        const where = collMismatch
+            ? `collection "${snap.currentCollection}" (expected "${targetColl}")`
+            : `scene "${snap.currentScene}" (expected "${targetScene}")`;
+        showToast({
+            text: `Call Guard: OBS is on ${where}.`,
+            variant: "default",
+            duration: 6000
+        });
+        return false;
+    }
+
+    let switchedCollection = false;
+    if (collMismatch && Native.obsSwitchCollection) {
+        const res = await Native.obsSwitchCollection(cfg, targetColl).catch(() => ({ ok: false, changed: false }));
+        if (!res.ok) return false;
+        switchedCollection = Boolean(res.changed);
+        if (switchedCollection) {
+            // OBS needs ~1.2s to load sources in the new collection before switching scenes or starting Virtual Cam
+            await new Promise(r => window.setTimeout(r, 1200));
+            if (!isRunning || (expectedSeq !== undefined && expectedSeq !== camTransitionSeq)) return true;
+        }
+    }
+
+    let switchedScene = false;
+    if (targetScene && (switchedCollection || sceneMismatch) && Native.obsSwitchScene) {
+        const sceneRes = await Native.obsSwitchScene(cfg, targetScene).catch(() => ({ ok: false }));
+        switchedScene = Boolean(sceneRes?.ok);
+    }
+
+    void refreshObsSnapshot(true);
+    if (switchedCollection || switchedScene) {
+        showToast({
+            text: `Call Guard applied: ${[switchedCollection ? targetColl : "", switchedScene ? targetScene : ""].filter(Boolean).join(" -> ")}`,
+            variant: "success",
+            duration: 4000
+        });
+    }
+    return switchedCollection;
+}
+
 function applyObsLiveStatusSideEffects(next: ObsLiveStatus) {
     const prevKey = obsLiveStatus
         ? `${obsLiveStatus.ok}|${obsLiveStatus.recording}|${obsLiveStatus.recordPaused}|${obsLiveStatus.streaming}`
@@ -276,9 +382,9 @@ function applyObsLiveStatusSideEffects(next: ObsLiveStatus) {
         notifyLiveIndicatorListeners();
     }
 
-    // Opt-in Auto Streamer Mode (strictly OFF by default)
-    if (settings.store.obsAutoStreamerMode) {
-        const isLive = Boolean(next.ok && next.streaming);
+    // Opt-in Auto Streamer Mode (strictly OFF by default; fail closed on OBS disconnect so we never drop protection mid-stream)
+    if (settings.store.obsAutoStreamerMode && next.ok) {
+        const isLive = Boolean(next.streaming);
         const currentlyInStreamerMode = Boolean(StreamerModeStore?.enabled);
 
         if (isLive && !currentlyInStreamerMode) {
@@ -368,104 +474,201 @@ async function refreshObsSnapshot(force = false): Promise<ObsSnapshot | null> {
     }
 }
 
-async function handleDiscordVoiceStateChange() {
-    if (!isRunning || !settings.store.obsEnabled || !Native) return;
+function isCamActiveInVoice(): boolean {
+    return Boolean(SelectedChannelStore?.getVoiceChannelId?.() && MediaEngineStore?.isVideoEnabled?.());
+}
 
-    const inVoice = Boolean(SelectedChannelStore?.getVoiceChannelId?.());
-    const videoOn = Boolean(MediaEngineStore?.isVideoEnabled?.());
-    const selfMute = Boolean(MediaEngineStore?.isSelfMute?.());
-    const selfDeaf = Boolean(MediaEngineStore?.isSelfDeaf?.());
+async function reconcileAmaranWithCamera() {
+    if (amaranSyncRunning) {
+        amaranSyncPending = true;
+        return;
+    }
+    amaranSyncRunning = true;
+    try {
+        do {
+            amaranSyncPending = false;
+            if (!isRunning || !settings.store.amaranEnabled || !settings.store.amaranAutoSync || !Native?.amaranGetStatus || !Native?.amaranSetState || !Native?.amaranSetPower) {
+                break;
+            }
+            const wantOn = isCamActiveInVoice();
+            const amCfg = getAmaranConfig();
 
-    const camActiveInVoice = inVoice && videoOn;
-    const cfg = getObsConfig();
-
-    // 1. Auto Start/Stop OBS Virtual Camera (with optional auto-launch OBS minimized)
-    if (camActiveInVoice !== lastCamActiveInVoice) {
-        lastCamActiveInVoice = camActiveInVoice;
-
-        if (settings.store.obsAutoVirtualCam) {
-            if (camActiveInVoice) {
-                const camName = (getDiscordSelectedCameraName() ?? "").toLowerCase();
-                if (camName.includes("obs")) {
-                    const res = await Native.obsSetVirtualCam(cfg, true).catch(() => ({ ok: false, changed: false }));
-                    if (res.ok && res.changed) {
-                        startedVirtualCamByPlugin = true;
-                        logger.info("Started OBS Virtual Camera automatically.");
-                        void refreshObsSnapshot(true);
-                    } else if (!res.ok && settings.store.obsAutoLaunch && Native.obsLaunchMinimized) {
-                        const launched = await Native.obsLaunchMinimized().catch(() => ({ ok: false }));
-                        if (launched.ok) {
-                            startedVirtualCamByPlugin = true;
-                            showToast({ text: "Launching OBS minimized with Virtual Camera...", variant: "default" });
-                            window.setTimeout(() => void refreshObsSnapshot(true), 4000);
-                        }
+            if (wantOn && !turnedOnAmaranByPlugin) {
+                const st = await Native.amaranGetStatus(amCfg, false).catch(() => null);
+                if (!isRunning) break;
+                if (st) amaranStatus = st;
+                // Re-check camera state after async status probe
+                if (!isCamActiveInVoice()) continue;
+                if (st?.ok && st.connected && st.on === false) {
+                    const targetPct = Number(settings.store.amaranCallBrightness) || 35;
+                    const next = await Native.amaranSetState(amCfg, true, targetPct).catch(() => null);
+                    if (next?.ok) {
+                        amaranStatus = next;
+                        turnedOnAmaranByPlugin = true;
+                        logger.info(`Turned Amaran keylight ON at ${targetPct}% for call.`);
+                        // If camera turned off while turning on, loop once more to shut down cleanly
+                        if (!isCamActiveInVoice()) amaranSyncPending = true;
                     }
                 }
-            } else if (startedVirtualCamByPlugin) {
-                startedVirtualCamByPlugin = false;
-                await Native.obsSetVirtualCam(cfg, false).catch(() => {});
-                logger.info("Stopped OBS Virtual Camera automatically.");
-                void refreshObsSnapshot(true);
-            }
-        }
-    }
-
-    // 2. OBS Mic Mute Sync (syncs Discord Self-Mute -> chosen OBS audio input)
-    const micInput = (settings.store.obsMicSyncInput ?? "").trim();
-    if (micInput && inVoice) {
-        const effectiveMute = selfMute || selfDeaf;
-        if (lastDiscordSelfMute !== effectiveMute) {
-            lastDiscordSelfMute = effectiveMute;
-            await Native.obsSetInputMute(cfg, micInput, effectiveMute).catch(() => {});
-        }
-    } else if (!inVoice) {
-        lastDiscordSelfMute = null;
-    }
-
-    // 3. Mute / Deafen -> OBS scene or filter sync
-    const trigger = settings.store.obsSyncTrigger;
-    const muteSyncActive = inVoice && (
-        trigger === "deafen"
-            ? selfDeaf
-            : trigger === "mute_or_deafen"
-                ? (selfMute || selfDeaf)
-                : false
-    );
-
-    if (muteSyncActive !== lastMuteSyncActive) {
-        lastMuteSyncActive = muteSyncActive;
-
-        const targetScene = (settings.store.obsMuteScene ?? "").trim();
-        const filterSource = (settings.store.obsMuteFilterSource ?? "").trim();
-        const filterName = (settings.store.obsMuteFilterName ?? "").trim();
-
-        if (muteSyncActive) {
-            if (targetScene) {
-                const snap = await refreshObsSnapshot(true);
-                if (snap?.ok && snap.currentScene && snap.currentScene !== targetScene) {
-                    sceneBeforeMute = snap.currentScene;
+            } else if (!wantOn && turnedOnAmaranByPlugin) {
+                // Never turn off keylight if OBS is recording/streaming (or cannot verify when OBS is enabled)
+                if (settings.store.obsEnabled && Native.obsGetLiveStatus) {
+                    const live = await Native.obsGetLiveStatus(getObsConfig()).catch(() => null);
+                    if (!isRunning) break;
+                    if (isCamActiveInVoice()) continue;
+                    if (live?.ok && (live.recording || live.streaming)) {
+                        turnedOnAmaranByPlugin = false;
+                        logger.info("Kept Amaran keylight ON because OBS is recording/streaming.");
+                        continue;
+                    }
                 }
-                await Native.obsSwitchScene(cfg, targetScene).catch(() => {});
+                if (isCamActiveInVoice()) continue;
+                turnedOnAmaranByPlugin = false;
+                const next = await Native.amaranSetPower(amCfg, false).catch(() => null);
+                if (next?.ok) amaranStatus = next;
             }
-            if (filterSource && filterName) {
-                await Native.obsSetFilter(cfg, filterSource, filterName, true).catch(() => {});
+        } while (amaranSyncPending && isRunning);
+    } finally {
+        amaranSyncRunning = false;
+    }
+}
+
+async function handleDiscordVoiceStateChange() {
+    if (!isRunning || (!settings.store.obsEnabled && !settings.store.amaranEnabled) || !Native) return;
+
+    // Trigger serialized Amaran reconciliation independently so it never blocks or races OBS
+    if (settings.store.amaranEnabled && settings.store.amaranAutoSync) {
+        void reconcileAmaranWithCamera();
+    }
+
+    if (!settings.store.obsEnabled) return;
+
+    // Serialize OBS voice/mute/cam transitions so an older async handler can never apply stale selfMute state
+    if (voiceSyncRunning) {
+        voiceSyncPending = true;
+        return;
+    }
+    voiceSyncRunning = true;
+    try {
+        do {
+            voiceSyncPending = false;
+            if (!isRunning || !settings.store.obsEnabled || !Native) break;
+
+            const camActiveInVoice = isCamActiveInVoice();
+            const cfg = getObsConfig();
+
+            // 1. OBS Client Call Guard + Auto Virtual Camera
+            if (camActiveInVoice !== lastCamActiveInVoice) {
+                lastCamActiveInVoice = camActiveInVoice;
+                const seq = ++camTransitionSeq;
+
+                if (camActiveInVoice) {
+                    const landingMode = settings.store.obsLandingMode;
+                    if (landingMode === "auto" || landingMode === "warn") {
+                        await applyObsLandingPreset(landingMode, seq);
+                        if (!isRunning || seq !== camTransitionSeq) continue;
+                    }
+
+                    if (settings.store.obsAutoVirtualCam && isCamActiveInVoice()) {
+                        const camName = (getDiscordSelectedCameraName() ?? "").toLowerCase();
+                        if (camName.includes("obs")) {
+                            const res = await Native.obsSetVirtualCam(cfg, true).catch(() => ({ ok: false, changed: false }));
+                            if (res.ok && res.changed) {
+                                startedVirtualCamByPlugin = true;
+                                logger.info("Started OBS Virtual Camera automatically.");
+                                void refreshObsSnapshot(true);
+                            } else if (!res.ok && settings.store.obsAutoLaunch && Native.obsLaunchMinimized) {
+                                const errMsg = String(("error" in res ? res.error : "") ?? "").toLowerCase();
+                                const isAuthErr = errMsg.includes("password") || errMsg.includes("authentication") || errMsg.includes("4009");
+                                const now = Date.now();
+                                if (!isAuthErr && now - lastObsAutoLaunchMs > 15_000) {
+                                    lastObsAutoLaunchMs = now;
+                                    const landingColl = (settings.store.obsLandingCollection ?? "").trim() || undefined;
+                                    const landingScene = (settings.store.obsLandingScene ?? "").trim() || undefined;
+                                    const launched = await Native.obsLaunchMinimized(landingColl, landingScene).catch(() => ({ ok: false }));
+                                    if (launched.ok) {
+                                        startedVirtualCamByPlugin = true;
+                                        showToast({ text: "Launching OBS minimized with Virtual Camera...", variant: "default" });
+                                        window.setTimeout(() => void refreshObsSnapshot(true), 4000);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (settings.store.obsAutoVirtualCam && startedVirtualCamByPlugin) {
+                    startedVirtualCamByPlugin = false;
+                    await Native.obsSetVirtualCam(cfg, false).catch(() => {});
+                    logger.info("Stopped OBS Virtual Camera automatically.");
+                    void refreshObsSnapshot(true);
+                }
             }
-            if (targetScene || (filterSource && filterName)) {
-                void refreshObsSnapshot(true);
+
+            // Re-read fresh mute/deafen/voice state AFTER any async OBS operations above
+            if (!isRunning || !settings.store.obsEnabled) break;
+            const inVoice = Boolean(SelectedChannelStore?.getVoiceChannelId?.());
+            const selfMute = Boolean(MediaEngineStore?.isSelfMute?.());
+            const selfDeaf = Boolean(MediaEngineStore?.isSelfDeaf?.());
+
+            // 2. OBS Mic Mute Sync (syncs Discord Self-Mute -> chosen OBS audio input)
+            const micInput = (settings.store.obsMicSyncInput ?? "").trim();
+            if (micInput && inVoice) {
+                const effectiveMute = selfMute || selfDeaf;
+                if (lastDiscordSelfMute !== effectiveMute) {
+                    lastDiscordSelfMute = effectiveMute;
+                    await Native.obsSetInputMute(cfg, micInput, effectiveMute).catch(() => {});
+                }
+            } else if (!inVoice) {
+                lastDiscordSelfMute = null;
             }
-        } else {
-            if (sceneBeforeMute) {
-                const restore = sceneBeforeMute;
-                sceneBeforeMute = null;
-                await Native.obsSwitchScene(cfg, restore).catch(() => {});
+
+            // 3. Mute / Deafen -> OBS scene or filter sync
+            const trigger = settings.store.obsSyncTrigger;
+            const muteSyncActive = inVoice && (
+                trigger === "deafen"
+                    ? selfDeaf
+                    : trigger === "mute_or_deafen"
+                        ? (selfMute || selfDeaf)
+                        : false
+            );
+
+            if (muteSyncActive !== lastMuteSyncActive) {
+                lastMuteSyncActive = muteSyncActive;
+
+                const targetScene = (settings.store.obsMuteScene ?? "").trim();
+                const filterSource = (settings.store.obsMuteFilterSource ?? "").trim();
+                const filterName = (settings.store.obsMuteFilterName ?? "").trim();
+
+                if (muteSyncActive) {
+                    if (targetScene) {
+                        const snap = await refreshObsSnapshot(true);
+                        if (snap?.ok && snap.currentScene && snap.currentScene !== targetScene) {
+                            sceneBeforeMute = snap.currentScene;
+                        }
+                        await Native.obsSwitchScene(cfg, targetScene).catch(() => {});
+                    }
+                    if (filterSource && filterName) {
+                        await Native.obsSetFilter(cfg, filterSource, filterName, true).catch(() => {});
+                    }
+                    if (targetScene || (filterSource && filterName)) {
+                        void refreshObsSnapshot(true);
+                    }
+                } else {
+                    if (sceneBeforeMute) {
+                        const restore = sceneBeforeMute;
+                        sceneBeforeMute = null;
+                        await Native.obsSwitchScene(cfg, restore).catch(() => {});
+                    }
+                    if (filterSource && filterName) {
+                        await Native.obsSetFilter(cfg, filterSource, filterName, false).catch(() => {});
+                    }
+                    if (targetScene || (filterSource && filterName)) {
+                        void refreshObsSnapshot(true);
+                    }
+                }
             }
-            if (filterSource && filterName) {
-                await Native.obsSetFilter(cfg, filterSource, filterName, false).catch(() => {});
-            }
-            if (targetScene || (filterSource && filterName)) {
-                void refreshObsSnapshot(true);
-            }
-        }
+        } while (voiceSyncPending && isRunning);
+    } finally {
+        voiceSyncRunning = false;
     }
 }
 
@@ -493,7 +696,27 @@ function launchCameraCheckModal() {
             settings.store.fps = fps;
             refreshActiveConnections();
         },
-        getDiscordSelectedCameraName
+        getDiscordSelectedCameraName,
+        amaran: settings.store.amaranEnabled && Native?.amaranGetStatus
+            ? {
+                getStatus: () => refreshAmaranStatus(true),
+                setPower: async on => {
+                    if (!Native?.amaranSetPower) return null;
+                    const res = await Native.amaranSetPower(getAmaranConfig(), on).catch(() => null);
+                    if (res?.ok) {
+                        amaranStatus = res;
+                        if (!on) turnedOnAmaranByPlugin = false;
+                    }
+                    return res;
+                },
+                setBrightness: async percent => {
+                    if (!Native?.amaranSetBrightness) return null;
+                    const res = await Native.amaranSetBrightness(getAmaranConfig(), percent).catch(() => null);
+                    if (res?.ok) amaranStatus = res;
+                    return res;
+                }
+            }
+            : undefined
     });
 }
 
@@ -621,6 +844,7 @@ function formatBitrateValue(kbps: number): string {
 const VideoQualityHeader = makeSectionHeader("Video Quality", "Lock outbound webcam resolution, FPS, and bitrate (screen shares are untouched).");
 const PreviewControlsHeader = makeSectionHeader("Preview & Quick Controls", "Local-only preview flipping, stats HUD, and shortcut visibility.");
 const ObsStudioHeader = makeSectionHeader("OBS Studio (WebSocket v5)", "Requires OBS Studio 28+ with Tools -> WebSocket Server Settings enabled.");
+const KeylightHeader = makeSectionHeader("Keylight (Amaran / Local HTTP)", "Optional sync with a local amaran-pc HTTP daemon on 127.0.0.1.");
 const UpdatesHeader = makeSectionHeader("Updates", "Optional background fast-forward updates from GitHub.");
 
 const ObsPickersPanel = createObsPickersComponent({
@@ -628,17 +852,26 @@ const ObsPickersPanel = createObsPickersComponent({
     refreshSnapshot: () => refreshObsSnapshot(true),
     testConnection: async () => (Native?.obsTestConnection ? Native.obsTestConnection(getObsConfig()) : null),
     getValues: () => ({
+        landingCollection: settings.store.obsLandingCollection || "",
+        landingScene: settings.store.obsLandingScene || "",
         muteScene: settings.store.obsMuteScene || "",
         muteFilterSource: settings.store.obsMuteFilterSource || "",
         muteFilterName: settings.store.obsMuteFilterName || "",
-        micSyncInput: settings.store.obsMicSyncInput || ""
+        micSyncInput: settings.store.obsMicSyncInput || "",
+        hideHelperScenes: settings.store.obsHideHelperScenes
     }),
+    setLandingCollection: val => { settings.store.obsLandingCollection = val; },
+    setLandingScene: val => { settings.store.obsLandingScene = val; },
     setMuteScene: val => { settings.store.obsMuteScene = val; },
     setMuteFilter: (source, filter) => {
         settings.store.obsMuteFilterSource = source;
         settings.store.obsMuteFilterName = filter;
     },
     setMicSyncInput: val => { settings.store.obsMicSyncInput = val; }
+});
+
+const AmaranStatusPanel = createAmaranStatusComponent({
+    getStatus: async refresh => (Native?.amaranGetStatus ? Native.amaranGetStatus(getAmaranConfig(), refresh) : null)
 });
 
 const settings = definePluginSettings({
@@ -848,7 +1081,37 @@ const settings = definePluginSettings({
         default: false,
         onChange: () => syncObsLivePolling()
     },
+    obsHideHelperScenes: {
+        type: OptionType.BOOLEAN,
+        displayName: "Hide Nested [BASE] / [KIT] Helper Scenes",
+        description: "Hides utility scenes prefixed with [BASE], [KIT], or _BASE from scene pickers while still surfacing their nested filters.",
+        hidden() { return !this.store.obsEnabled; },
+        default: true
+    },
+    obsLandingMode: {
+        type: OptionType.SELECT,
+        displayName: "Call Guard Mode (Landing Collection / Scene)",
+        description: "Protects calls from starting on the wrong OBS Scene Collection or scene (collection switching is always blocked while recording/live).",
+        hidden() { return !this.store.obsEnabled; },
+        options: [
+            { label: "Off", value: "off", default: true },
+            { label: "Warn Only (Toast if wrong collection/scene)", value: "warn" },
+            { label: "Auto-Switch on Cam On", value: "auto" }
+        ]
+    },
     // Backed by ObsPickersPanel dropdowns (hidden raw string storage)
+    obsLandingCollection: {
+        type: OptionType.STRING,
+        description: "Backed by OBS pickers panel",
+        hidden: true,
+        default: ""
+    },
+    obsLandingScene: {
+        type: OptionType.STRING,
+        description: "Backed by OBS pickers panel",
+        hidden: true,
+        default: ""
+    },
     obsMuteScene: {
         type: OptionType.STRING,
         description: "Backed by OBS pickers panel",
@@ -872,6 +1135,56 @@ const settings = definePluginSettings({
         description: "Backed by OBS pickers panel",
         hidden: true,
         default: ""
+    },
+
+    // --- KEYLIGHT (AMARAN) ---
+    sectionKeylight: {
+        type: OptionType.COMPONENT,
+        component: KeylightHeader
+    },
+    amaranEnabled: {
+        type: OptionType.BOOLEAN,
+        displayName: "Enable Local Amaran Keylight Control",
+        description: "Connect to a local amaran-pc HTTP daemon on 127.0.0.1 for auto-keylight on cam-on, quick brightness presets, and a live dimmer in Camera Check.",
+        default: false,
+        onChange: (val: boolean) => {
+            if (val) void refreshAmaranStatus(true);
+            else amaranStatus = null;
+        }
+    },
+    amaranPort: {
+        type: OptionType.NUMBER,
+        displayName: "Amaran Daemon Port",
+        description: "Localhost port for amaran-pc (default 7779).",
+        hidden() { return !this.store.amaranEnabled; },
+        default: 7779,
+        min: 1,
+        max: 65535
+    },
+    amaranStatusPanel: {
+        type: OptionType.COMPONENT,
+        hidden() { return !this.store.amaranEnabled; },
+        component: AmaranStatusPanel
+    },
+    amaranAutoSync: {
+        type: OptionType.BOOLEAN,
+        displayName: "Auto Turn Keylight On/Off With Camera",
+        description: "Turns your keylight ON at your call preset when Discord cam starts (if currently off), and turns it OFF on cam-off only if WebcamPro turned it on and OBS isn't recording.",
+        hidden() { return !this.store.amaranEnabled; },
+        default: true
+    },
+    amaranCallBrightness: {
+        type: OptionType.SLIDER,
+        displayName: "Call Keylight Brightness (%)",
+        description: "Target brightness percentage when WebcamPro turns on your keylight automatically.",
+        hidden() { return !this.store.amaranEnabled; },
+        markers: [10, 25, 35, 50, 75, 100],
+        default: 35,
+        stickToMarkers: false,
+        componentProps: {
+            onMarkerRender: (v: number) => `${Math.round(v)}%`,
+            onValueRender: (v: number) => `${Math.round(v)}%`
+        }
     },
 
     // --- UPDATES ---
@@ -908,8 +1221,13 @@ const menuActions: WebcamProMenuActions = {
         showVideoButtonMenu: settings.store.showVideoButtonMenu,
         obsEnabled: settings.store.obsEnabled,
         obsRecordingIndicator: settings.store.obsRecordingIndicator,
+        obsHideHelperScenes: settings.store.obsHideHelperScenes,
+        obsLandingCollection: settings.store.obsLandingCollection || "",
+        obsLandingScene: settings.store.obsLandingScene || "",
         obsSnapshot,
-        obsLiveStatus
+        obsLiveStatus,
+        amaranEnabled: settings.store.amaranEnabled,
+        amaranStatus
     }),
     subscribeLiveIndicator: cb => {
         liveIndicatorListeners.add(cb);
@@ -953,7 +1271,9 @@ const menuActions: WebcamProMenuActions = {
     },
     obsLaunch: onUpdated => {
         if (!Native?.obsLaunchMinimized) return;
-        void Native.obsLaunchMinimized().then(res => {
+        const landingColl = (settings.store.obsLandingCollection ?? "").trim() || undefined;
+        const landingScene = (settings.store.obsLandingScene ?? "").trim() || undefined;
+        void Native.obsLaunchMinimized(landingColl, landingScene).then(res => {
             if (res.ok) {
                 showToast({ text: "Launching OBS minimized with Virtual Camera...", variant: "success" });
                 window.setTimeout(() => void refreshObsSnapshot(true).then(() => onUpdated?.()), 4000);
@@ -1015,6 +1335,20 @@ const menuActions: WebcamProMenuActions = {
             }
         });
     },
+    obsSwitchCollection: (collectionName, onUpdated) => {
+        if (!Native?.obsSwitchCollection) return;
+        void Native.obsSwitchCollection(getObsConfig(), collectionName).then(res => {
+            if (res.ok) {
+                showToast({ text: `Switched OBS collection to "${collectionName}".`, variant: "success" });
+                window.setTimeout(() => void refreshObsSnapshot(true).then(() => onUpdated?.()), 1200);
+            } else {
+                showToast({ text: `OBS collection switch blocked: ${res.error ?? "failed"}`, variant: "critical", duration: 5000 });
+            }
+        });
+    },
+    obsApplyLandingPreset: onUpdated => {
+        void applyObsLandingPreset("auto").then(() => onUpdated?.());
+    },
     obsSwitchScene: (sceneName, onUpdated) => {
         if (!Native?.obsSwitchScene) return;
         void Native.obsSwitchScene(getObsConfig(), sceneName).then(res => {
@@ -1048,6 +1382,35 @@ const menuActions: WebcamProMenuActions = {
                 void refreshObsSnapshot(true).then(() => onUpdated?.());
             } else {
                 showToast({ text: `OBS filter error: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    amaranRefresh: onUpdated => {
+        void refreshAmaranStatus(false).then(() => onUpdated?.());
+    },
+    amaranTogglePower: onUpdated => {
+        if (!Native?.amaranSetPower) return;
+        const nextOn = !amaranStatus?.on;
+        void Native.amaranSetPower(getAmaranConfig(), nextOn).then(res => {
+            if (res.ok) {
+                amaranStatus = res;
+                if (!nextOn) turnedOnAmaranByPlugin = false;
+                showToast({ text: `Keylight turned ${nextOn ? "ON" : "OFF"}.`, variant: "success" });
+                onUpdated?.();
+            } else {
+                showToast({ text: `Keylight error: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    amaranSetPreset: (percent, onUpdated) => {
+        if (!Native?.amaranSetState) return;
+        void Native.amaranSetState(getAmaranConfig(), true, percent).then(res => {
+            if (res.ok) {
+                amaranStatus = res;
+                showToast({ text: `Keylight set to ${percent}%.`, variant: "success" });
+                onUpdated?.();
+            } else {
+                showToast({ text: `Keylight error: ${res.error ?? "failed"}`, variant: "critical" });
             }
         });
     }
@@ -1115,6 +1478,8 @@ export default definePlugin({
         startedVirtualCamByPlugin = false;
         streamerModeEnabledByPlugin = false;
         sceneBeforeMute = null;
+        turnedOnAmaranByPlugin = false;
+        camTransitionSeq = 0;
 
         updatePreviewFlipCss();
         refreshActiveConnections();
@@ -1127,6 +1492,9 @@ export default definePlugin({
 
         if (settings.store.obsEnabled) {
             void refreshObsSnapshot(true);
+        }
+        if (settings.store.amaranEnabled) {
+            void refreshAmaranStatus(false);
         }
 
         if (settings.store.autoUpdate) {
@@ -1162,11 +1530,27 @@ export default definePlugin({
         SelectedChannelStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
         PopoutWindowStore?.removeChangeListener?.(onPopoutWindowStoreChange);
 
+        if (streamerModeEnabledByPlugin) {
+            streamerModeEnabledByPlugin = false;
+            try {
+                FluxDispatcher.dispatch({
+                    type: "STREAMER_MODE_UPDATE",
+                    key: "enabled",
+                    value: false
+                });
+            } catch {
+                // Ignore dispatcher errors during teardown
+            }
+        }
         obsSnapshot = null;
         obsLiveStatus = null;
+        amaranStatus = null;
         startedVirtualCamByPlugin = false;
-        streamerModeEnabledByPlugin = false;
         sceneBeforeMute = null;
+        turnedOnAmaranByPlugin = false;
+        voiceSyncPending = false;
+        amaranSyncPending = false;
+        camTransitionSeq++;
         syncObsLivePolling();
         syncStatsPolling();
         updatePreviewFlipCss();
