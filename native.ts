@@ -14,13 +14,21 @@ import { promisify } from "util";
 import {
     ObsActionResult,
     ObsConfig,
+    obsGetLiveStatus as runObsGetLiveStatus,
     obsGetSnapshot as runObsGetSnapshot,
+    obsLaunchMinimized as runObsLaunchMinimized,
+    ObsLiveStatus,
+    obsSaveReplay as runObsSaveReplay,
     obsSetFilter as runObsSetFilter,
+    obsSetInputMute as runObsSetInputMute,
+    obsSetSceneItemEnabled as runObsSetSceneItemEnabled,
     obsSetVirtualCam as runObsSetVirtualCam,
     ObsSnapshot,
     obsSwitchScene as runObsSwitchScene,
     obsTestConnection as runObsTestConnection,
-    ObsTestResult
+    ObsTestResult,
+    obsToggleRecord as runObsToggleRecord,
+    obsToggleRecordPause as runObsToggleRecordPause
 } from "./obsClient";
 
 const execFileAsync = promisify(execFile);
@@ -176,7 +184,10 @@ async function runUpdateTransaction(): Promise<UpdateCheckResult> {
         if (localHead !== targetSha) {
             const changedFiles = await run("git", ["diff", "--name-only", localHead, targetSha], pluginDir, 5_000)
                 .catch(() => "native.ts");
-            nativeChanged = changedFiles.split(/\r?\n/).some(f => f.trim() === "native.ts");
+            nativeChanged = changedFiles.split(/\r?\n/).some(f => {
+                const name = f.trim();
+                return name === "native.ts" || name === "obsClient.ts";
+            });
 
             // Fast-forward only to the exact verified SHA
             await run("git", ["merge", "--ff-only", targetSha], pluginDir, 10_000);
@@ -228,6 +239,10 @@ export async function obsTestConnection(_event: IpcMainInvokeEvent, cfg: ObsConf
     return runObsTestConnection(cfg);
 }
 
+export async function obsGetLiveStatus(_event: IpcMainInvokeEvent, cfg: ObsConfig): Promise<ObsLiveStatus> {
+    return runObsGetLiveStatus(cfg);
+}
+
 export async function obsSetVirtualCam(_event: IpcMainInvokeEvent, cfg: ObsConfig, active: boolean): Promise<ObsActionResult> {
     return runObsSetVirtualCam(cfg, active);
 }
@@ -240,6 +255,16 @@ export async function obsSwitchScene(_event: IpcMainInvokeEvent, cfg: ObsConfig,
     return runObsSwitchScene(cfg, sceneName);
 }
 
+export async function obsSetSceneItemEnabled(
+    _event: IpcMainInvokeEvent,
+    cfg: ObsConfig,
+    sceneName: string,
+    sceneItemId: number,
+    enabled: boolean
+): Promise<ObsActionResult> {
+    return runObsSetSceneItemEnabled(cfg, sceneName, sceneItemId, enabled);
+}
+
 export async function obsSetFilter(
     _event: IpcMainInvokeEvent,
     cfg: ObsConfig,
@@ -248,4 +273,29 @@ export async function obsSetFilter(
     enabled: boolean
 ): Promise<ObsActionResult> {
     return runObsSetFilter(cfg, sourceName, filterName, enabled);
+}
+
+export async function obsToggleRecord(_event: IpcMainInvokeEvent, cfg: ObsConfig): Promise<ObsActionResult> {
+    return runObsToggleRecord(cfg);
+}
+
+export async function obsToggleRecordPause(_event: IpcMainInvokeEvent, cfg: ObsConfig): Promise<ObsActionResult> {
+    return runObsToggleRecordPause(cfg);
+}
+
+export async function obsSaveReplay(_event: IpcMainInvokeEvent, cfg: ObsConfig, revealInFolder = false): Promise<ObsActionResult> {
+    return runObsSaveReplay(cfg, revealInFolder);
+}
+
+export async function obsSetInputMute(
+    _event: IpcMainInvokeEvent,
+    cfg: ObsConfig,
+    inputName: string,
+    muted: boolean
+): Promise<ObsActionResult> {
+    return runObsSetInputMute(cfg, inputName, muted);
+}
+
+export async function obsLaunchMinimized(_event: IpcMainInvokeEvent): Promise<ObsActionResult> {
+    return runObsLaunchMinimized();
 }

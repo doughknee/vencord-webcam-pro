@@ -56,7 +56,6 @@ function pickPrimaryOutboundVideo(entries: OutboundVideoStat[] | undefined): Out
     const videos = entries.filter(e => e && e.type === "video");
     if (videos.length === 0) return null;
 
-    // Pick highest resolution active stream (main simulcast layer)
     return videos.reduce((best, cur) => {
         const bestPx = (best.resolution?.width ?? 0) * (best.resolution?.height ?? 0);
         const curPx = (cur.resolution?.width ?? 0) * (cur.resolution?.height ?? 0);
@@ -65,34 +64,45 @@ function pickPrimaryOutboundVideo(entries: OutboundVideoStat[] | undefined): Out
     });
 }
 
-function findOwnPreviewHost(): HTMLElement | null {
-    const mirrors = document.querySelectorAll<HTMLElement>('[class^="mirror_"], [class*=" mirror_"]');
-    let bestHost: HTMLElement | null = null;
-    let bestArea = 0;
+function findOwnPreviewHost(doc: Document): HTMLElement | null {
+    try {
+        const mirrors = doc.querySelectorAll<HTMLElement>('[class^="mirror_"], [class*=" mirror_"]');
+        let bestHost: HTMLElement | null = null;
+        let bestArea = 0;
 
-    for (const el of mirrors) {
-        // Skip tiny thumbnails or hidden elements
-        const rect = el.getBoundingClientRect();
-        if (rect.width < 110 || rect.height < 60) continue;
+        for (const el of mirrors) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width < 110 || rect.height < 60) continue;
 
-        // Attach to the untransformed parent container so text is never mirrored or upside-down
-        const parent = el.parentElement;
-        if (!parent) continue;
+            const parent = el.parentElement;
+            if (!parent) continue;
 
-        const area = rect.width * rect.height;
-        if (area > bestArea) {
-            bestArea = area;
-            bestHost = parent;
+            const area = rect.width * rect.height;
+            if (area > bestArea) {
+                bestArea = area;
+                bestHost = parent;
+            }
+        }
+        return bestHost;
+    } catch {
+        return null;
+    }
+}
+
+export function clearStatsHud(docs: Document[] = [document]) {
+    for (const doc of docs) {
+        try {
+            doc.querySelectorAll(`[${HUD_ATTR}]`).forEach(el => el.remove());
+        } catch {
+            // Ignore closed popout documents
         }
     }
-    return bestHost;
 }
 
-export function clearStatsHud() {
-    document.querySelectorAll(`[${HUD_ATTR}]`).forEach(el => el.remove());
-}
-
-export async function updateStatsHud(connections: Iterable<StatsConnectionLike>) {
+export async function updateStatsHud(
+    connections: Iterable<StatsConnectionLike>,
+    docs: Document[] = [document]
+) {
     let activeConn: StatsConnectionLike | null = null;
     let stat: OutboundVideoStat | null = null;
 
@@ -117,13 +127,11 @@ export async function updateStatsHud(connections: Iterable<StatsConnectionLike>)
         }
     }
 
-    const host = findOwnPreviewHost();
-    if (!activeConn || !stat || !host) {
-        clearStatsHud();
+    if (!activeConn || !stat) {
+        clearStatsHud(docs);
         return;
     }
 
-    // Compute bitrate (prefer Discord's live mediaBitrate, fall back to bytesSent delta)
     let bps = Number(stat.bitrate ?? 0);
     const now = performance.now();
     const bytes = Number(stat.bytesSent ?? 0);
@@ -140,59 +148,70 @@ export async function updateStatsHud(connections: Iterable<StatsConnectionLike>)
     const fps = Math.round(stat.frameRateEncode ?? stat.frameRateInput ?? 0);
     const bitrateLabel = formatBitrate(bps);
     const throttled = Boolean(stat.bandwidthLimitedResolution || stat.cpuLimitedResolution);
-
-    // Ensure only one pill exists and sits on the current host
-    document.querySelectorAll<HTMLElement>(`[${HUD_ATTR}]`).forEach(el => {
-        if (el.parentElement !== host) el.remove();
-    });
-
-    if (getComputedStyle(host).position === "static") {
-        host.style.position = "relative";
-    }
-
-    let pill = host.querySelector<HTMLElement>(`:scope > [${HUD_ATTR}]`);
-    if (!pill) {
-        pill = document.createElement("div");
-        pill.setAttribute(HUD_ATTR, "1");
-        Object.assign(pill.style, {
-            position: "absolute",
-            top: "8px",
-            left: "8px",
-            zIndex: "20",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "6px",
-            padding: "3px 8px",
-            borderRadius: "6px",
-            background: "rgba(17, 18, 20, 0.78)",
-            backdropFilter: "blur(6px)",
-            color: "#f2f3f5",
-            fontSize: "11px",
-            fontWeight: "600",
-            lineHeight: "1.3",
-            fontFamily: "var(--font-code, ui-monospace, SFMono-Regular, Menlo, monospace)",
-            fontVariantNumeric: "tabular-nums",
-            letterSpacing: "0.01em",
-            pointerEvents: "none",
-            userSelect: "none",
-            boxShadow: "0 1px 4px rgba(0, 0, 0, 0.35)"
-        });
-        host.appendChild(pill);
-    }
-
     const dotColor = throttled ? "#f0b232" : "#23a55a";
     const text = `${resLabel} · ${fps > 0 ? `${fps}fps` : "--"} · ${bitrateLabel}`;
 
-    pill.replaceChildren();
-    const dot = document.createElement("span");
-    Object.assign(dot.style, {
-        width: "6px",
-        height: "6px",
-        borderRadius: "50%",
-        background: dotColor,
-        flexShrink: "0"
-    });
-    const label = document.createElement("span");
-    label.textContent = text;
-    pill.append(dot, label);
+    for (const doc of docs) {
+        try {
+            const host = findOwnPreviewHost(doc);
+            if (!host) {
+                doc.querySelectorAll(`[${HUD_ATTR}]`).forEach(el => el.remove());
+                continue;
+            }
+
+            doc.querySelectorAll<HTMLElement>(`[${HUD_ATTR}]`).forEach(el => {
+                if (el.parentElement !== host) el.remove();
+            });
+
+            const win = doc.defaultView;
+            if (win && win.getComputedStyle(host).position === "static") {
+                host.style.position = "relative";
+            }
+
+            let pill = host.querySelector<HTMLElement>(`:scope > [${HUD_ATTR}]`);
+            if (!pill) {
+                pill = doc.createElement("div");
+                pill.setAttribute(HUD_ATTR, "1");
+                Object.assign(pill.style, {
+                    position: "absolute",
+                    top: "8px",
+                    left: "8px",
+                    zIndex: "20",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                    padding: "3px 8px",
+                    borderRadius: "6px",
+                    background: "rgba(17, 18, 20, 0.78)",
+                    backdropFilter: "blur(6px)",
+                    color: "#f2f3f5",
+                    fontSize: "11px",
+                    fontWeight: "600",
+                    lineHeight: "1.3",
+                    fontFamily: "var(--font-code, ui-monospace, SFMono-Regular, Menlo, monospace)",
+                    fontVariantNumeric: "tabular-nums",
+                    letterSpacing: "0.01em",
+                    pointerEvents: "none",
+                    userSelect: "none",
+                    boxShadow: "0 1px 4px rgba(0, 0, 0, 0.35)"
+                });
+                host.appendChild(pill);
+            }
+
+            pill.replaceChildren();
+            const dot = doc.createElement("span");
+            Object.assign(dot.style, {
+                width: "6px",
+                height: "6px",
+                borderRadius: "50%",
+                background: dotColor,
+                flexShrink: "0"
+            });
+            const label = doc.createElement("span");
+            label.textContent = text;
+            pill.append(dot, label);
+        } catch {
+            // Ignore closed or detached popout documents
+        }
+    }
 }

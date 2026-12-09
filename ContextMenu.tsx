@@ -9,7 +9,7 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { findComponentByCodeLazy } from "@webpack";
 import { Menu, Popout, React, useEffect, useRef, UserStore, useState } from "@webpack/common";
 
-import type { ObsSnapshot } from "./obsClient";
+import type { ObsLiveStatus, ObsSnapshot } from "./obsClient";
 
 export interface WebcamProMenuActions {
     getState: () => {
@@ -21,8 +21,11 @@ export interface WebcamProMenuActions {
         showStatsOverlay: boolean;
         showVideoButtonMenu: boolean;
         obsEnabled: boolean;
+        obsRecordingIndicator: boolean;
         obsSnapshot: ObsSnapshot | null;
+        obsLiveStatus: ObsLiveStatus | null;
     };
+    subscribeLiveIndicator: (cb: () => void) => () => void;
     toggleForceQuality: () => void;
     toggleFlipH: () => void;
     toggleFlipV: () => void;
@@ -32,28 +35,24 @@ export interface WebcamProMenuActions {
     openCameraCheck: () => void;
     openPluginSettings: () => void;
     obsRefresh: (onUpdated?: () => void) => void;
+    obsLaunch: (onUpdated?: () => void) => void;
     obsToggleVirtualCam: (onUpdated?: () => void) => void;
+    obsToggleRecord: (onUpdated?: () => void) => void;
+    obsToggleRecordPause: (onUpdated?: () => void) => void;
+    obsSaveReplay: (onUpdated?: () => void) => void;
     obsSwitchScene: (sceneName: string, onUpdated?: () => void) => void;
+    obsToggleSceneItem: (sceneName: string, sceneItemId: number, sourceName: string, nextEnabled: boolean, onUpdated?: () => void) => void;
     obsToggleFilter: (sourceName: string, filterName: string, nextEnabled: boolean, onUpdated?: () => void) => void;
 }
 
 const PanelButton = findComponentByCodeLazy(".GREEN,positionKeyStemOverride:");
 
-function CameraCheckIcon() {
-    return (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path
-                fill="currentColor"
-                d="M4 6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-1.8l4.2 2.4A1 1 0 0 0 21.7 15.7V8.3a1 1 0 0 0-1.5-.87L16 9.8V8a2 2 0 0 0-2-2H4Zm5 3.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z"
-            />
-        </svg>
-    );
-}
-
 function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null, rerender?: () => void) {
     const connected = Boolean(snap?.ok);
     const scenes = snap?.scenes ?? [];
+    const sceneItems = snap?.sceneItems ?? [];
     const filters = snap?.filters ?? [];
+    const currentScene = snap?.currentScene ?? "";
 
     return (
         <Menu.MenuItem id="webcam-pro-obs" label="OBS Studio">
@@ -65,10 +64,28 @@ function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null
                         checked={Boolean(snap?.virtualCamActive)}
                         action={() => actions.obsToggleVirtualCam(rerender)}
                     />
+                    <Menu.MenuCheckboxItem
+                        id="webcam-pro-obs-record"
+                        label={snap?.recording ? (snap.recordPaused ? "Recording (Paused)" : "Recording (Active)") : "Start Recording"}
+                        checked={Boolean(snap?.recording)}
+                        action={() => actions.obsToggleRecord(rerender)}
+                    />
+                    {snap?.recording && (
+                        <Menu.MenuItem
+                            id="webcam-pro-obs-record-pause"
+                            label={snap.recordPaused ? "Resume Recording" : "Pause Recording"}
+                            action={() => actions.obsToggleRecordPause(rerender)}
+                        />
+                    )}
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-replay"
+                        label={snap?.replayBufferActive ? "Save Replay Clip" : "Save Replay Clip (Buffer Off)"}
+                        action={() => actions.obsSaveReplay(rerender)}
+                    />
                     <Menu.MenuSeparator />
                     <Menu.MenuItem
                         id="webcam-pro-obs-scenes"
-                        label={`Scene${snap?.currentScene ? ` (${snap.currentScene})` : ""}`}
+                        label={`Scene${currentScene ? ` (${currentScene})` : ""}`}
                         disabled={scenes.length === 0}
                     >
                         {scenes.map(sceneName => (
@@ -77,8 +94,23 @@ function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null
                                 id={`webcam-pro-obs-scene-${sceneName}`}
                                 group="webcam-pro-obs-scene"
                                 label={sceneName}
-                                checked={snap?.currentScene === sceneName}
+                                checked={currentScene === sceneName}
                                 action={() => actions.obsSwitchScene(sceneName, rerender)}
+                            />
+                        ))}
+                    </Menu.MenuItem>
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-sources"
+                        label={`Sources (${sceneItems.length})`}
+                        disabled={sceneItems.length === 0 || !currentScene}
+                    >
+                        {sceneItems.map(item => (
+                            <Menu.MenuCheckboxItem
+                                key={`${item.sceneItemId}`}
+                                id={`webcam-pro-obs-src-${item.sceneItemId}`}
+                                label={item.sourceName}
+                                checked={item.sceneItemEnabled}
+                                action={() => actions.obsToggleSceneItem(currentScene, item.sceneItemId, item.sourceName, !item.sceneItemEnabled, rerender)}
                             />
                         ))}
                     </Menu.MenuItem>
@@ -105,11 +137,18 @@ function buildObsSubmenu(actions: WebcamProMenuActions, snap: ObsSnapshot | null
                     />
                 </>
             ) : (
-                <Menu.MenuItem
-                    id="webcam-pro-obs-connect"
-                    label={snap?.error ? "OBS Offline (Click to Retry)" : "Connect / Refresh OBS"}
-                    action={() => actions.obsRefresh(rerender)}
-                />
+                <>
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-launch"
+                        label="Launch OBS Minimized (Virtual Cam)"
+                        action={() => actions.obsLaunch(rerender)}
+                    />
+                    <Menu.MenuItem
+                        id="webcam-pro-obs-connect"
+                        label={snap?.error ? "OBS Offline (Click to Retry)" : "Connect / Refresh OBS"}
+                        action={() => actions.obsRefresh(rerender)}
+                    />
+                </>
             )}
         </Menu.MenuItem>
     );
@@ -230,7 +269,42 @@ export function createQuickAccessButton(
 ) {
     return ErrorBoundary.wrap(function WebcamProPanelButton(props: { nameplate?: unknown; }) {
         const buttonRef = useRef<HTMLButtonElement | null>(null);
-        if (!shouldShow()) return null;
+        const [, setIndicatorTick] = useState(0);
+        const visible = shouldShow();
+
+        useEffect(() => {
+            if (!visible) return;
+            return actions.subscribeLiveIndicator(() => setIndicatorTick(t => t + 1));
+        }, [visible]);
+
+        if (!visible) return null;
+
+        const state = actions.getState();
+        const live = state.obsLiveStatus;
+        const showDot = state.obsEnabled && state.obsRecordingIndicator && Boolean(live?.ok) && Boolean(live?.recording || live?.streaming);
+        const dotColor = live?.streaming || (live?.recording && !live?.recordPaused) ? "#f23f42" : "#f0b232";
+
+        const statusSuffix = showDot
+            ? (live?.streaming && live?.recording
+                ? " · OBS LIVE + REC"
+                : live?.streaming
+                    ? " · OBS LIVE"
+                    : live?.recordPaused
+                        ? " · OBS REC PAUSED"
+                        : " · OBS REC")
+            : "";
+
+        const IconWithDot = () => (
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                    fill="currentColor"
+                    d="M4 6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-1.8l4.2 2.4A1 1 0 0 0 21.7 15.7V8.3a1 1 0 0 0-1.5-.87L16 9.8V8a2 2 0 0 0-2-2H4Zm5 3.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z"
+                />
+                {showDot && (
+                    <circle cx="19.5" cy="4.5" r="3.5" fill={dotColor} stroke="var(--bg-overlay-3, #111214)" strokeWidth="1.5" />
+                )}
+            </svg>
+        );
 
         return (
             <Popout
@@ -244,8 +318,9 @@ export function createQuickAccessButton(
                 {popoutProps => (
                     <PanelButton
                         ref={buttonRef}
-                        tooltipText="WebcamPro Quick Options (Right-click: Camera Check)"
-                        icon={CameraCheckIcon}
+                        tooltipText={`WebcamPro Quick Options (Right-click: Camera Check)${statusSuffix}`}
+                        icon={IconWithDot}
+                        redGlow={showDot && dotColor === "#f23f42"}
                         plated={props?.nameplate != null}
                         onClick={popoutProps.onClick}
                         onContextMenu={(e: React.MouseEvent) => {

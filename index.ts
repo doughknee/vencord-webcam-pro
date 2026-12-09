@@ -11,7 +11,15 @@ import { openPluginModal } from "@components/settings";
 import { Logger } from "@utils/Logger";
 import { relaunch } from "@utils/native";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { MediaEngineStore, React, SelectedChannelStore, showToast } from "@webpack/common";
+import {
+    FluxDispatcher,
+    MediaEngineStore,
+    PopoutWindowStore,
+    React,
+    SelectedChannelStore,
+    showToast,
+    StreamerModeStore
+} from "@webpack/common";
 
 import { openCameraCheckModal } from "./CameraCheckModal";
 import {
@@ -20,7 +28,8 @@ import {
     createVideoDeviceContextPatch,
     WebcamProMenuActions
 } from "./ContextMenu";
-import type { ObsConfig, ObsSnapshot } from "./obsClient";
+import type { ObsConfig, ObsLiveStatus, ObsSnapshot } from "./obsClient";
+import { createObsPickersComponent, makeSectionHeader } from "./SettingsUI";
 import { clearStatsHud, StatsConnectionLike, updateStatsHud } from "./StatsHud";
 
 const logger = new Logger("WebcamPro");
@@ -67,6 +76,8 @@ interface VideoQualityManagerLike {
 }
 
 const activeConnections = new Set<RtcConnectionLike>();
+const liveIndicatorListeners = new Set<() => void>();
+
 let isRunning = false;
 let lastAppliedQuality: Record<string, unknown> | null = null;
 let updateTimer: number | null = null;
@@ -76,12 +87,39 @@ let statsTickInFlight = false;
 
 // OBS runtime state
 let obsSnapshot: ObsSnapshot | null = null;
+let obsLiveStatus: ObsLiveStatus | null = null;
 let obsRefreshInFlight = false;
 let lastObsRefreshMs = 0;
+let obsLiveInterval: number | null = null;
+let obsLiveTickInFlight = false;
 let lastCamActiveInVoice = false;
 let lastMuteSyncActive = false;
+let lastDiscordSelfMute: boolean | null = null;
 let startedVirtualCamByPlugin = false;
+let streamerModeEnabledByPlugin = false;
 let sceneBeforeMute: string | null = null;
+
+function notifyLiveIndicatorListeners() {
+    for (const cb of liveIndicatorListeners) {
+        try { cb(); } catch { /* ignore */ }
+    }
+}
+
+function getAllDocuments(): Document[] {
+    const docs: Document[] = [document];
+    try {
+        const keys = PopoutWindowStore?.getWindowKeys?.() ?? [];
+        for (const key of keys) {
+            const win = PopoutWindowStore?.getWindow?.(key);
+            if (win && !win.closed && win.document && !docs.includes(win.document)) {
+                docs.push(win.document);
+            }
+        }
+    } catch {
+        // Ignore popout store access errors
+    }
+    return docs;
+}
 
 function cloneWithPrototype<T extends object>(obj: T, patch: Partial<T>): T {
     return Object.assign(Object.create(Object.getPrototypeOf(obj)), obj, patch);
@@ -116,10 +154,12 @@ function pruneDestroyedConnections() {
 }
 
 function updatePreviewFlipCss() {
-    let styleEl = document.getElementById(STYLE_ID) as HTMLStyleElement | null;
+    const docs = getAllDocuments();
 
     if (!isRunning) {
-        styleEl?.remove();
+        for (const doc of docs) {
+            try { doc.getElementById(STYLE_ID)?.remove(); } catch { /* ignore */ }
+        }
         return;
     }
 
@@ -135,18 +175,29 @@ function updatePreviewFlipCss() {
         transform = "scale(-1, -1)";
     }
 
-    if (!transform) {
-        styleEl?.remove();
-        return;
-    }
+    const css = transform
+        ? `[class^="mirror_"], [class*=" mirror_"] { transform: ${transform} !important; }`
+        : "";
 
-    if (!styleEl) {
-        styleEl = document.createElement("style");
-        styleEl.id = STYLE_ID;
-        document.head.appendChild(styleEl);
+    for (const doc of docs) {
+        try {
+            let styleEl = doc.getElementById(STYLE_ID) as HTMLStyleElement | null;
+            if (!css) {
+                styleEl?.remove();
+                continue;
+            }
+            if (!styleEl) {
+                styleEl = doc.createElement("style");
+                styleEl.id = STYLE_ID;
+                doc.head.appendChild(styleEl);
+            }
+            if (styleEl.textContent !== css) {
+                styleEl.textContent = css;
+            }
+        } catch {
+            // Ignore closed popouts
+        }
     }
-
-    styleEl.textContent = `[class^="mirror_"], [class*=" mirror_"] { transform: ${transform} !important; }`;
 }
 
 function refreshActiveConnections() {
@@ -167,24 +218,25 @@ function syncStatsPolling() {
             window.clearInterval(statsInterval);
             statsInterval = null;
         }
-        clearStatsHud();
+        clearStatsHud(getAllDocuments());
         return;
     }
 
     if (statsInterval === null) {
         statsInterval = window.setInterval(() => {
+            const docs = getAllDocuments();
             if (!isRunning || !settings.store.showStatsOverlay) {
-                clearStatsHud();
+                clearStatsHud(docs);
                 return;
             }
             pruneDestroyedConnections();
             if (activeConnections.size === 0) {
-                clearStatsHud();
+                clearStatsHud(docs);
                 return;
             }
             if (statsTickInFlight) return;
             statsTickInFlight = true;
-            void updateStatsHud(activeConnections).finally(() => {
+            void updateStatsHud(activeConnections, docs).finally(() => {
                 statsTickInFlight = false;
             });
         }, 1000);
@@ -213,7 +265,80 @@ function getObsConfig(): ObsConfig {
     };
 }
 
-async function refreshObsSnapshot(force = false) {
+function applyObsLiveStatusSideEffects(next: ObsLiveStatus) {
+    const prevKey = obsLiveStatus
+        ? `${obsLiveStatus.ok}|${obsLiveStatus.recording}|${obsLiveStatus.recordPaused}|${obsLiveStatus.streaming}`
+        : "";
+    const nextKey = `${next.ok}|${next.recording}|${next.recordPaused}|${next.streaming}`;
+    obsLiveStatus = next;
+
+    if (prevKey !== nextKey) {
+        notifyLiveIndicatorListeners();
+    }
+
+    // Opt-in Auto Streamer Mode (strictly OFF by default)
+    if (settings.store.obsAutoStreamerMode) {
+        const isLive = Boolean(next.ok && next.streaming);
+        const currentlyInStreamerMode = Boolean(StreamerModeStore?.enabled);
+
+        if (isLive && !currentlyInStreamerMode) {
+            streamerModeEnabledByPlugin = true;
+            FluxDispatcher.dispatch({
+                type: "STREAMER_MODE_UPDATE",
+                key: "enabled",
+                value: true
+            });
+        } else if (!isLive && streamerModeEnabledByPlugin) {
+            streamerModeEnabledByPlugin = false;
+            FluxDispatcher.dispatch({
+                type: "STREAMER_MODE_UPDATE",
+                key: "enabled",
+                value: false
+            });
+        }
+    }
+}
+
+async function pollObsLiveStatus() {
+    if (!isRunning || !settings.store.obsEnabled || !Native?.obsGetLiveStatus) return;
+    if (obsLiveTickInFlight) return;
+    obsLiveTickInFlight = true;
+    try {
+        const status = await Native.obsGetLiveStatus(getObsConfig());
+        if (isRunning) applyObsLiveStatusSideEffects(status);
+    } catch {
+        if (isRunning) applyObsLiveStatusSideEffects({ ok: false });
+    } finally {
+        obsLiveTickInFlight = false;
+    }
+}
+
+function syncObsLivePolling() {
+    const needsPoll = isRunning
+        && settings.store.obsEnabled
+        && (settings.store.obsRecordingIndicator || settings.store.obsAutoStreamerMode);
+
+    if (!needsPoll) {
+        if (obsLiveInterval !== null) {
+            window.clearInterval(obsLiveInterval);
+            obsLiveInterval = null;
+        }
+        if (obsLiveStatus !== null) {
+            obsLiveStatus = null;
+            notifyLiveIndicatorListeners();
+        }
+        return;
+    }
+
+    if (obsLiveInterval === null) {
+        void pollObsLiveStatus();
+        obsLiveInterval = window.setInterval(() => {
+            void pollObsLiveStatus();
+        }, 5000);
+    }
+}
+
+async function refreshObsSnapshot(force = false): Promise<ObsSnapshot | null> {
     if (!isRunning || !settings.store.obsEnabled || !Native?.obsGetSnapshot) return null;
     const now = Date.now();
     if (!force && (obsRefreshInFlight || now - lastObsRefreshMs < 2000)) {
@@ -225,6 +350,15 @@ async function refreshObsSnapshot(force = false) {
     try {
         const snap = await Native.obsGetSnapshot(getObsConfig());
         obsSnapshot = snap;
+        applyObsLiveStatusSideEffects({
+            ok: snap.ok,
+            virtualCamActive: snap.virtualCamActive,
+            recording: snap.recording,
+            recordPaused: snap.recordPaused,
+            streaming: snap.streaming,
+            replayBufferActive: snap.replayBufferActive,
+            error: snap.error
+        });
         return snap;
     } catch (err) {
         obsSnapshot = { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -245,7 +379,7 @@ async function handleDiscordVoiceStateChange() {
     const camActiveInVoice = inVoice && videoOn;
     const cfg = getObsConfig();
 
-    // 1. Auto Start/Stop OBS Virtual Camera
+    // 1. Auto Start/Stop OBS Virtual Camera (with optional auto-launch OBS minimized)
     if (camActiveInVoice !== lastCamActiveInVoice) {
         lastCamActiveInVoice = camActiveInVoice;
 
@@ -258,6 +392,13 @@ async function handleDiscordVoiceStateChange() {
                         startedVirtualCamByPlugin = true;
                         logger.info("Started OBS Virtual Camera automatically.");
                         void refreshObsSnapshot(true);
+                    } else if (!res.ok && settings.store.obsAutoLaunch && Native.obsLaunchMinimized) {
+                        const launched = await Native.obsLaunchMinimized().catch(() => ({ ok: false }));
+                        if (launched.ok) {
+                            startedVirtualCamByPlugin = true;
+                            showToast({ text: "Launching OBS minimized with Virtual Camera...", variant: "default" });
+                            window.setTimeout(() => void refreshObsSnapshot(true), 4000);
+                        }
                     }
                 }
             } else if (startedVirtualCamByPlugin) {
@@ -269,7 +410,19 @@ async function handleDiscordVoiceStateChange() {
         }
     }
 
-    // 2. Mute / Deafen -> OBS scene or filter sync
+    // 2. OBS Mic Mute Sync (syncs Discord Self-Mute -> chosen OBS audio input)
+    const micInput = (settings.store.obsMicSyncInput ?? "").trim();
+    if (micInput && inVoice) {
+        const effectiveMute = selfMute || selfDeaf;
+        if (lastDiscordSelfMute !== effectiveMute) {
+            lastDiscordSelfMute = effectiveMute;
+            await Native.obsSetInputMute(cfg, micInput, effectiveMute).catch(() => {});
+        }
+    } else if (!inVoice) {
+        lastDiscordSelfMute = null;
+    }
+
+    // 3. Mute / Deafen -> OBS scene or filter sync
     const trigger = settings.store.obsSyncTrigger;
     const muteSyncActive = inVoice && (
         trigger === "deafen"
@@ -437,44 +590,6 @@ async function runAutoUpdateCheck(manual = false) {
     }
 }
 
-function TestObsButtonComponent() {
-    const [testing, setTesting] = React.useState(false);
-
-    async function onClick() {
-        if (testing) return;
-        if (!Native?.obsTestConnection) {
-            showToast({ text: "OBS WebSocket integration requires Discord Desktop (restart Discord if you just updated).", variant: "critical", duration: 6000 });
-            return;
-        }
-        setTesting(true);
-        try {
-            const res = await Native.obsTestConnection(getObsConfig());
-            if (res.ok) {
-                showToast({
-                    text: `Connected to OBS ${res.obsVersion} (WS ${res.wsVersion}) · Virtual Cam: ${res.virtualCamActive ? "ON" : "OFF"}`,
-                    variant: "success",
-                    duration: 5000
-                });
-                void refreshObsSnapshot(true);
-            } else {
-                showToast({
-                    text: `OBS connection failed: ${res.error ?? "unknown error"}`,
-                    variant: "critical",
-                    duration: 6000
-                });
-            }
-        } finally {
-            setTesting(false);
-        }
-    }
-
-    return React.createElement(
-        Button,
-        { onClick, disabled: testing },
-        testing ? "Testing OBS Connection..." : "Test OBS Connection"
-    );
-}
-
 function CheckForUpdatesComponent() {
     const [checking, setChecking] = React.useState(false);
 
@@ -496,19 +611,46 @@ function CheckForUpdatesComponent() {
 }
 
 function formatBitrateMarker(kbps: number): string {
-    const mbps = kbps / 1000;
-    return Number.isInteger(mbps) ? `${mbps}M` : `${mbps.toFixed(1)}M`;
+    return `${Math.round(kbps / 1000)}M`;
 }
 
 function formatBitrateValue(kbps: number): string {
     return `${Math.round(kbps)} kbps`;
 }
 
+const VideoQualityHeader = makeSectionHeader("Video Quality", "Lock outbound webcam resolution, FPS, and bitrate (screen shares are untouched).");
+const PreviewControlsHeader = makeSectionHeader("Preview & Quick Controls", "Local-only preview flipping, stats HUD, and shortcut visibility.");
+const ObsStudioHeader = makeSectionHeader("OBS Studio (WebSocket v5)", "Requires OBS Studio 28+ with Tools -> WebSocket Server Settings enabled.");
+const UpdatesHeader = makeSectionHeader("Updates", "Optional background fast-forward updates from GitHub.");
+
+const ObsPickersPanel = createObsPickersComponent({
+    getSnapshot: () => obsSnapshot,
+    refreshSnapshot: () => refreshObsSnapshot(true),
+    testConnection: async () => (Native?.obsTestConnection ? Native.obsTestConnection(getObsConfig()) : null),
+    getValues: () => ({
+        muteScene: settings.store.obsMuteScene || "",
+        muteFilterSource: settings.store.obsMuteFilterSource || "",
+        muteFilterName: settings.store.obsMuteFilterName || "",
+        micSyncInput: settings.store.obsMicSyncInput || ""
+    }),
+    setMuteScene: val => { settings.store.obsMuteScene = val; },
+    setMuteFilter: (source, filter) => {
+        settings.store.obsMuteFilterSource = source;
+        settings.store.obsMuteFilterName = filter;
+    },
+    setMicSyncInput: val => { settings.store.obsMicSyncInput = val; }
+});
+
 const settings = definePluginSettings({
+    // --- VIDEO QUALITY ---
+    sectionQuality: {
+        type: OptionType.COMPONENT,
+        component: VideoQualityHeader
+    },
     forceQuality: {
         type: OptionType.BOOLEAN,
         displayName: "Force Max Webcam Quality",
-        description: "Lock your webcam resolution, FPS, and bitrate floor so Discord stops dropping quality mid-call. Does not affect screen shares.",
+        description: "Lock your webcam resolution, FPS, and bitrate floor so Discord stops dropping quality mid-call.",
         default: true,
         onChange: () => refreshActiveConnections()
     },
@@ -516,6 +658,7 @@ const settings = definePluginSettings({
         type: OptionType.SELECT,
         displayName: "Webcam Resolution",
         description: "Target capture and encode resolution for your webcam.",
+        disabled() { return !this.store.forceQuality; },
         options: [
             { label: "720p (1280x720)", value: "1280x720" },
             { label: "1080p (1920x1080)", value: "1920x1080", default: true },
@@ -527,7 +670,8 @@ const settings = definePluginSettings({
     fps: {
         type: OptionType.SELECT,
         displayName: "Webcam Frame Rate",
-        description: "Target frame rate. Also prevents Discord from halving FPS after 15 seconds of silence or when muted.",
+        description: "Target frame rate. Also stops Discord from halving FPS after 15 seconds of silence or when muted.",
+        disabled() { return !this.store.forceQuality; },
         options: [
             { label: "30 FPS", value: 30, default: true },
             { label: "60 FPS", value: 60 }
@@ -536,9 +680,10 @@ const settings = definePluginSettings({
     },
     minBitrateKbps: {
         type: OptionType.SLIDER,
-        displayName: "Minimum Bitrate (kbps)",
-        description: "Lowest bitrate Discord is allowed to drop your webcam to (stock Discord floor is 150 kbps; clamped to Maximum Bitrate).",
-        markers: [500, 1000, 1500, 2000, 2500, 3000, 4000, 5000],
+        displayName: "Minimum Bitrate",
+        description: "Lowest bitrate Discord is allowed to drop your webcam to (stock Discord floor is 150 kbps; clamped to Max Bitrate).",
+        disabled() { return !this.store.forceQuality; },
+        markers: [1000, 2000, 3000, 4000, 5000],
         default: 2500,
         stickToMarkers: false,
         componentProps: {
@@ -549,9 +694,10 @@ const settings = definePluginSettings({
     },
     maxBitrateKbps: {
         type: OptionType.SLIDER,
-        displayName: "Maximum Bitrate (kbps)",
+        displayName: "Maximum Bitrate",
         description: "Target and ceiling bitrate for your webcam (stock Discord max is 2500 kbps).",
-        markers: [2500, 3500, 4500, 6000, 8000, 10000],
+        disabled() { return !this.store.forceQuality; },
+        markers: [2000, 4000, 6000, 8000, 10000],
         default: 6000,
         stickToMarkers: false,
         componentProps: {
@@ -564,34 +710,41 @@ const settings = definePluginSettings({
         type: OptionType.BOOLEAN,
         displayName: "Prevent Resolution Downscaling",
         description: "Uses Discord's native no-degradation encoder mode so minor network blips don't downscale your webcam.",
+        disabled() { return !this.store.forceQuality; },
         default: true,
         onChange: () => refreshActiveConnections()
+    },
+
+    // --- PREVIEW & CONTROLS ---
+    sectionPreview: {
+        type: OptionType.COMPONENT,
+        component: PreviewControlsHeader
     },
     flipHorizontal: {
         type: OptionType.BOOLEAN,
         displayName: "Flip Own Preview Horizontally (Un-Mirror)",
-        description: "Un-mirrors your own webcam preview so you see yourself the way others see you. Local only.",
+        description: "Un-mirrors your own webcam preview (including Popout call windows) so you see yourself as others do. Local only.",
         default: true,
         onChange: () => updatePreviewFlipCss()
     },
     flipVertical: {
         type: OptionType.BOOLEAN,
         displayName: "Flip Own Preview Vertically",
-        description: "Flips your own webcam preview upside down. Local only.",
+        description: "Flips your own webcam preview upside down (including Popout call windows). Local only.",
         default: false,
         onChange: () => updatePreviewFlipCss()
     },
     showStatsOverlay: {
         type: OptionType.BOOLEAN,
         displayName: "Show Live Stats Pill on Preview",
-        description: "Displays a subtle live resolution, FPS, and bitrate badge on your own webcam preview during calls.",
+        description: "Displays a live resolution, FPS, and bitrate badge on your own webcam preview during calls.",
         default: true,
         onChange: () => syncStatsPolling()
     },
     showPanelButton: {
         type: OptionType.BOOLEAN,
         displayName: "Show Bottom-Panel Quick Access Button",
-        description: "Shows the WebcamPro quick-access button next to Mute & Deafen (left-click: quick options menu, right-click: Camera Check).",
+        description: "Shows the WebcamPro quick-access button next to Mute & Deafen (left-click: quick menu, right-click: Camera Check).",
         default: true
     },
     showVideoButtonMenu: {
@@ -600,20 +753,28 @@ const settings = definePluginSettings({
         description: "Adds the WebcamPro submenu to Discord's Camera / Video button menu in calls (does not affect right-clicking your video preview tile).",
         default: true
     },
+
+    // --- OBS STUDIO ---
+    sectionObs: {
+        type: OptionType.COMPONENT,
+        component: ObsStudioHeader
+    },
     obsEnabled: {
         type: OptionType.BOOLEAN,
         displayName: "Enable OBS WebSocket Integration",
-        description: "Connect to OBS Studio (Tools -> WebSocket Server Settings) for auto Virtual Camera, right-click scene/filter switching, and Mute/Deafen sync.",
+        description: "Connect to OBS Studio for Virtual Camera automation, live scene/source/filter switching, recording/replay controls, and Mute/Deafen sync.",
         default: false,
         onChange: (val: boolean) => {
             if (val) void refreshObsSnapshot(true);
             else obsSnapshot = null;
+            syncObsLivePolling();
         }
     },
     obsHost: {
         type: OptionType.STRING,
         displayName: "OBS WebSocket Host",
         description: "Localhost or private LAN IP running OBS WebSocket v5.",
+        hidden() { return !this.store.obsEnabled; },
         default: "127.0.0.1",
         placeholder: "127.0.0.1"
     },
@@ -621,6 +782,7 @@ const settings = definePluginSettings({
         type: OptionType.NUMBER,
         displayName: "OBS WebSocket Port",
         description: "OBS WebSocket port (default 4455).",
+        hidden() { return !this.store.obsEnabled; },
         default: 4455,
         min: 1,
         max: 65535
@@ -628,55 +790,99 @@ const settings = definePluginSettings({
     obsPassword: {
         type: OptionType.STRING,
         displayName: "OBS WebSocket Password",
-        description: "Password from OBS -> Tools -> WebSocket Server Settings -> Show Connect Info (leave blank if auth is disabled).",
+        description: "Password from OBS -> Tools -> WebSocket Server Settings -> Show Connect Info (leave blank if auth is off).",
+        hidden() { return !this.store.obsEnabled; },
         default: "",
         placeholder: "Optional password"
     },
-    obsTestButton: {
+    obsPickers: {
         type: OptionType.COMPONENT,
-        component: TestObsButtonComponent
+        hidden() { return !this.store.obsEnabled; },
+        component: ObsPickersPanel
     },
     obsAutoVirtualCam: {
         type: OptionType.BOOLEAN,
-        displayName: "OBS: Auto Start/Stop Virtual Camera",
-        description: "Automatically starts OBS Virtual Camera when your Discord camera turns on (only if OBS Virtual Camera is selected) and stops it when you turn off cam or leave.",
+        displayName: "Auto Start/Stop OBS Virtual Camera",
+        description: "Starts OBS Virtual Camera when your Discord cam turns on (only if OBS Virtual Camera is selected) and stops it when you turn off cam or leave.",
+        hidden() { return !this.store.obsEnabled; },
+        default: true
+    },
+    obsAutoLaunch: {
+        type: OptionType.BOOLEAN,
+        displayName: "Auto-Launch OBS Minimized if Not Running",
+        description: "If OBS isn't running when you turn on OBS Virtual Camera in Discord, silently launch OBS minimized to tray with Virtual Camera active.",
+        hidden() { return !this.store.obsEnabled; },
+        default: false
+    },
+    obsRecordingIndicator: {
+        type: OptionType.BOOLEAN,
+        displayName: "Show Recording / Live Dot on Bottom-Panel Button",
+        description: "Displays a live red (or amber paused) status dot on the WebcamPro button whenever OBS is recording or streaming.",
+        hidden() { return !this.store.obsEnabled; },
+        default: true,
+        onChange: () => syncObsLivePolling()
+    },
+    obsReplayOpenFolder: {
+        type: OptionType.BOOLEAN,
+        displayName: "Reveal Saved Replay Clip in Explorer",
+        description: "When clicking 'Save Replay Clip' in the quick menu, highlight the saved clip in File Explorer (path is always copied to clipboard).",
+        hidden() { return !this.store.obsEnabled; },
         default: true
     },
     obsSyncTrigger: {
         type: OptionType.SELECT,
-        displayName: "OBS: Mute / Deafen Sync Trigger",
-        description: "Automatically switch OBS scene or toggle an OBS filter when you mute or deafen in a Discord call.",
+        displayName: "Mute / Deafen Sync Trigger",
+        description: "When to apply the Mute / Deafen Scene and Filter chosen above.",
+        hidden() { return !this.store.obsEnabled; },
         options: [
             { label: "Off", value: "off", default: true },
             { label: "On Deafen Only", value: "deafen" },
             { label: "On Mute or Deafen", value: "mute_or_deafen" }
         ]
     },
+    obsAutoStreamerMode: {
+        type: OptionType.BOOLEAN,
+        displayName: "Auto-Enable Discord Streamer Mode When OBS Goes Live",
+        description: "Automatically turns on Discord Streamer Mode while OBS is streaming and restores it when the stream stops.",
+        hidden() { return !this.store.obsEnabled; },
+        default: false,
+        onChange: () => syncObsLivePolling()
+    },
+    // Backed by ObsPickersPanel dropdowns (hidden raw string storage)
     obsMuteScene: {
         type: OptionType.STRING,
-        displayName: "OBS: Mute / Deafen Scene (Optional)",
-        description: "OBS scene to switch to while muted/deafened (restores your previous scene when you unmute).",
-        default: "",
-        placeholder: "e.g. BRB"
+        description: "Backed by OBS pickers panel",
+        hidden: true,
+        default: ""
     },
     obsMuteFilterSource: {
         type: OptionType.STRING,
-        displayName: "OBS: Mute / Deafen Filter Source (Optional)",
-        description: "OBS source name that holds the filter below (e.g. Webcam).",
-        default: "",
-        placeholder: "e.g. Webcam"
+        description: "Backed by OBS pickers panel",
+        hidden: true,
+        default: ""
     },
     obsMuteFilterName: {
         type: OptionType.STRING,
-        displayName: "OBS: Mute / Deafen Filter Name (Optional)",
-        description: "OBS filter to enable while muted/deafened and disable on unmute (e.g. Blur).",
-        default: "",
-        placeholder: "e.g. Blur"
+        description: "Backed by OBS pickers panel",
+        hidden: true,
+        default: ""
+    },
+    obsMicSyncInput: {
+        type: OptionType.STRING,
+        description: "Backed by OBS pickers panel",
+        hidden: true,
+        default: ""
+    },
+
+    // --- UPDATES ---
+    sectionUpdates: {
+        type: OptionType.COMPONENT,
+        component: UpdatesHeader
     },
     autoUpdate: {
         type: OptionType.BOOLEAN,
         displayName: "Auto-Update on Discord Launch (Opt-In)",
-        description: "When enabled, silently checks GitHub for fast-forward WebcamPro updates when Discord opens and rebuilds in the background (skips dirty or diverged checkouts).",
+        description: "Silently checks GitHub for fast-forward WebcamPro updates when Discord opens and rebuilds in the background (skips dirty or diverged checkouts).",
         default: false
     },
     autoReloadOnUpdate: {
@@ -701,8 +907,14 @@ const menuActions: WebcamProMenuActions = {
         showStatsOverlay: settings.store.showStatsOverlay,
         showVideoButtonMenu: settings.store.showVideoButtonMenu,
         obsEnabled: settings.store.obsEnabled,
-        obsSnapshot
+        obsRecordingIndicator: settings.store.obsRecordingIndicator,
+        obsSnapshot,
+        obsLiveStatus
     }),
+    subscribeLiveIndicator: cb => {
+        liveIndicatorListeners.add(cb);
+        return () => liveIndicatorListeners.delete(cb);
+    },
     toggleForceQuality: () => {
         settings.store.forceQuality = !settings.store.forceQuality;
         refreshActiveConnections();
@@ -739,6 +951,17 @@ const menuActions: WebcamProMenuActions = {
     obsRefresh: onUpdated => {
         void refreshObsSnapshot(false).then(() => onUpdated?.());
     },
+    obsLaunch: onUpdated => {
+        if (!Native?.obsLaunchMinimized) return;
+        void Native.obsLaunchMinimized().then(res => {
+            if (res.ok) {
+                showToast({ text: "Launching OBS minimized with Virtual Camera...", variant: "success" });
+                window.setTimeout(() => void refreshObsSnapshot(true).then(() => onUpdated?.()), 4000);
+            } else {
+                showToast({ text: `Could not launch OBS: ${res.error ?? "failed"}`, variant: "critical", duration: 6000 });
+            }
+        });
+    },
     obsToggleVirtualCam: onUpdated => {
         if (!Native?.obsSetVirtualCam) return;
         const next = !obsSnapshot?.virtualCamActive;
@@ -752,6 +975,46 @@ const menuActions: WebcamProMenuActions = {
             }
         });
     },
+    obsToggleRecord: onUpdated => {
+        if (!Native?.obsToggleRecord) return;
+        void Native.obsToggleRecord(getObsConfig()).then(res => {
+            if (res.ok) {
+                showToast({ text: `OBS Recording ${res.active ? "started" : "stopped"}.`, variant: "success" });
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
+            } else {
+                showToast({ text: `OBS Recording error: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    obsToggleRecordPause: onUpdated => {
+        if (!Native?.obsToggleRecordPause) return;
+        void Native.obsToggleRecordPause(getObsConfig()).then(res => {
+            if (res.ok) {
+                showToast({ text: `OBS Recording ${res.active ? "paused" : "resumed"}.`, variant: "success" });
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
+            } else {
+                showToast({ text: `OBS Pause error: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    obsSaveReplay: onUpdated => {
+        if (!Native?.obsSaveReplay) return;
+        void Native.obsSaveReplay(getObsConfig(), settings.store.obsReplayOpenFolder).then(res => {
+            if (res.ok) {
+                const fileName = res.savedPath ? res.savedPath.split(/[\\/]/).pop() : "";
+                showToast({
+                    text: fileName
+                        ? `Replay saved (${fileName}) - path copied to clipboard.`
+                        : "OBS Replay Buffer clip saved.",
+                    variant: "success",
+                    duration: 5000
+                });
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
+            } else {
+                showToast({ text: `Replay Buffer error: ${res.error ?? "is Replay Buffer active in OBS?"}`, variant: "critical", duration: 6000 });
+            }
+        });
+    },
     obsSwitchScene: (sceneName, onUpdated) => {
         if (!Native?.obsSwitchScene) return;
         void Native.obsSwitchScene(getObsConfig(), sceneName).then(res => {
@@ -760,6 +1023,17 @@ const menuActions: WebcamProMenuActions = {
                 void refreshObsSnapshot(true).then(() => onUpdated?.());
             } else {
                 showToast({ text: `OBS scene switch failed: ${res.error ?? "failed"}`, variant: "critical" });
+            }
+        });
+    },
+    obsToggleSceneItem: (sceneName, sceneItemId, sourceName, nextEnabled, onUpdated) => {
+        if (!Native?.obsSetSceneItemEnabled) return;
+        void Native.obsSetSceneItemEnabled(getObsConfig(), sceneName, sceneItemId, nextEnabled).then(res => {
+            if (res.ok) {
+                showToast({ text: `OBS source "${sourceName}" ${nextEnabled ? "shown" : "hidden"}.`, variant: "success" });
+                void refreshObsSnapshot(true).then(() => onUpdated?.());
+            } else {
+                showToast({ text: `OBS source error: ${res.error ?? "failed"}`, variant: "critical" });
             }
         });
     },
@@ -791,9 +1065,14 @@ function onVoiceOrMediaStoreChange() {
     void handleDiscordVoiceStateChange();
 }
 
+function onPopoutWindowStoreChange() {
+    // Re-apply preview flip CSS whenever a popout call window opens or closes
+    updatePreviewFlipCss();
+}
+
 export default definePlugin({
     name: "WebcamPro",
-    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping, live stats pill, pre-call Camera Check, and optional OBS WebSocket v5 control.",
+    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping (with Popout support), live stats pill, pre-call Camera Check, and optional OBS WebSocket v5 control.",
     authors: [{ name: "doughknee", id: 297795474868535298n }],
     settings,
 
@@ -832,15 +1111,19 @@ export default definePlugin({
         isRunning = true;
         lastCamActiveInVoice = Boolean(SelectedChannelStore?.getVoiceChannelId?.() && MediaEngineStore?.isVideoEnabled?.());
         lastMuteSyncActive = false;
+        lastDiscordSelfMute = null;
         startedVirtualCamByPlugin = false;
+        streamerModeEnabledByPlugin = false;
         sceneBeforeMute = null;
 
         updatePreviewFlipCss();
         refreshActiveConnections();
         syncStatsPolling();
+        syncObsLivePolling();
 
         MediaEngineStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
         SelectedChannelStore?.addChangeListener?.(onVoiceOrMediaStoreChange);
+        PopoutWindowStore?.addChangeListener?.(onPopoutWindowStoreChange);
 
         if (settings.store.obsEnabled) {
             void refreshObsSnapshot(true);
@@ -859,7 +1142,8 @@ export default definePlugin({
                 settings: { ...settings.store, obsPassword: settings.store.obsPassword ? "***" : "" },
                 activeConnections: activeConnections.size,
                 lastAppliedQuality,
-                obsConnected: Boolean(obsSnapshot?.ok)
+                obsConnected: Boolean(obsSnapshot?.ok),
+                obsLiveStatus
             })
         };
     },
@@ -876,9 +1160,14 @@ export default definePlugin({
         }
         MediaEngineStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
         SelectedChannelStore?.removeChangeListener?.(onVoiceOrMediaStoreChange);
+        PopoutWindowStore?.removeChangeListener?.(onPopoutWindowStoreChange);
+
         obsSnapshot = null;
+        obsLiveStatus = null;
         startedVirtualCamByPlugin = false;
+        streamerModeEnabledByPlugin = false;
         sceneBeforeMute = null;
+        syncObsLivePolling();
         syncStatsPolling();
         updatePreviewFlipCss();
         refreshActiveConnections();

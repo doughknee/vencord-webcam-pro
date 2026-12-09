@@ -1,19 +1,31 @@
 # WebcamPro (Vencord Userplugin)
 
-Forces maximum webcam quality in Discord so your camera stops randomly dropping to blurry low-bitrate video mid-call, and adds local-only horizontal/vertical webcam preview flip toggles.
+Forces maximum webcam quality in Discord so your camera stops randomly dropping to blurry low-bitrate video mid-call, adds local-only preview flipping (including Popout windows), a live outbound stats pill, a pre-call Camera Check modal, and optional OBS Studio WebSocket v5 control.
 
 ## Features
 
+### Video Quality
 - **Force Max Webcam Quality:** Overrides Discord's `VideoQualityManager` (webcam only — never affects Go Live screen shares) to lock capture/encode resolution (`720p` / `1080p` / `1440p` / `4K`), frame rate (`30` / `60 FPS`), minimum bitrate floor (default `2500 kbps` instead of Discord's `150 kbps`), and max/target bitrate (default `6000 kbps`).
 - **No Idle FPS Drops:** Stops Discord from cutting your webcam framerate after 15 seconds of silence or while muted.
 - **Prevent Resolution Downscaling:** Uses Discord's native no-degradation WebRTC encoder preference.
-- **Flip Own Preview (Local-Only):** Independently toggle horizontal (un-mirror) and vertical flip for your own camera preview without changing what anyone else sees.
-- **Bottom-Panel Quick Access Button:** Camera icon next to Mute/Deafen — left-click opens the full WebcamPro quick menu (Camera Check, Force Quality, Live Stats Pill, Flip H/V, Resolution, FPS, OBS Studio controls, and Open WebcamPro Settings); right-click jumps straight into Camera Check. Toggleable independently from the Video button right-click menu.
-- **Right-Click Quick Menu:** Also available by right-clicking your own video preview tile or Discord's Camera button in calls.
+
+### Preview & Quick Controls
+- **Bottom-Panel Quick Access Button:** Camera icon next to Mute/Deafen — **left-click** opens the full WebcamPro quick menu (Camera Check, Force Quality, Live Stats Pill, Flip H/V, Resolution, FPS, OBS Studio controls, and Open WebcamPro Settings); **right-click** jumps straight into **Camera Check**.
+- **Flip Own Preview (Local-Only + Popout Support):** Independently toggle horizontal (un-mirror) and vertical flip for your own camera preview across both the main Discord window and Popout call windows without changing what anyone else sees.
+- **Live Outbound Stats Pill:** Subtle corner badge (`1080p · 30fps · 4.2 Mbps`) with a green/amber throttle dot on your preview during calls (works in Popout windows too).
 - **Pre-Call Camera Check Modal:** Local-only 16:9 preview with your flip settings applied, real negotiated `WxH · fps` readout, camera switcher, and quick controls before turning on your cam in a call.
-- **Live Stats Pill:** Subtle corner badge (`1080p · 30fps · 4.2 Mbps`) on your own preview showing live outbound encode stats and a green/amber health indicator.
-- **OBS WebSocket v5 Integration (Opt-In):** Connect directly to OBS Studio (`Tools -> WebSocket Server Settings`, port `4455`) with zero extra dependencies to auto start/stop OBS Virtual Camera with your Discord cam, switch OBS scenes & toggle source filters from the right-click tile menu, and sync Discord Mute/Deafen to an OBS scene or camera filter.
-- **Live Updates:** Changing sliders or toggles in **Settings -> Vencord -> Plugins -> WebcamPro** applies mid-call immediately.
+- **Independent Menu Toggles:** Toggle the bottom-panel button and the Video button right-click menu independently in settings.
+
+### OBS Studio Integration (Opt-In, Zero Dependencies)
+Enable **OBS WebSocket Integration** in plugin settings (requires OBS Studio 28+ with *Tools -> WebSocket Server Settings* enabled):
+- **Auto Start/Stop OBS Virtual Camera** (+ optional **Auto-Launch OBS Minimized** if OBS isn't running yet).
+- **Live Red / Amber Status Dot** on the bottom-panel button whenever OBS is recording or streaming, plus **Start/Stop/Pause Recording** in the quick menu.
+- **Save Replay Clip** from the quick menu — copies the saved clip path to your clipboard and optionally reveals it in File Explorer.
+- **Live Scene, Source Visibility & Filter Controls** directly in the quick menu.
+- **Live OBS Dropdown Pickers in Settings** for Mute/Deafen Scene, Mute/Deafen Source Filter, and OBS Mic Mute Sync.
+- **Auto-Enable Discord Streamer Mode** when OBS goes live (opt-in, off by default).
+
+### Updates
 - **Opt-In Auto-Updates & One-Click Update Check:** Off by default for security transparency. Enable **Auto-Update on Discord Launch** in plugin settings (or pass `-AutoUpdate` / `AUTO_UPDATE=1` on install) for silent background fast-forward updates on launch, or click **Check for Updates Now** anytime.
 
 ## Install or Update
@@ -42,6 +54,5 @@ curl -fsSL https://raw.githubusercontent.com/doughknee/vencord-webcam-pro/main/i
 
 ## Verify It's Working
 
-1. Join a voice channel and turn on your webcam.
-2. Click the green **Voice Connected** signal icon -> **Debug** -> **Outbound** to see your live resolution, FPS, and bitrate hold steady.
-3. **Recommended Discord setting:** Go to **Settings -> Voice & Video -> Quality of Service** and turn **OFF** *Enable Quality of Service High Packet Priority* — Windows and routers frequently mishandle QoS tags and cause WebRTC bitrate collapses.
+1. Join a voice channel and turn on your webcam — your live stats pill will appear in the top-left of your preview, or click **Voice Connected -> Debug -> Outbound**.
+2. **Recommended Discord setting:** Go to **Settings -> Voice & Video -> Quality of Service** and turn **OFF** *Enable Quality of Service High Packet Priority* — Windows and routers frequently mishandle QoS tags and cause WebRTC bitrate collapses.

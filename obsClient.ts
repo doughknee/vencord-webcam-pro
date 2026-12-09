@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+import { spawn } from "child_process";
 import crypto from "crypto";
+import { clipboard, shell } from "electron";
+import { existsSync } from "fs";
+import path from "path";
 
 export interface ObsConfig {
     host: string;
@@ -18,13 +22,28 @@ export interface ObsFilterInfo {
     filterEnabled: boolean;
 }
 
-export interface ObsSnapshot {
+export interface ObsSceneItemInfo {
+    sceneItemId: number;
+    sourceName: string;
+    sceneItemEnabled: boolean;
+}
+
+export interface ObsLiveStatus {
     ok: boolean;
     virtualCamActive?: boolean;
+    recording?: boolean;
+    recordPaused?: boolean;
+    streaming?: boolean;
+    replayBufferActive?: boolean;
+    error?: string;
+}
+
+export interface ObsSnapshot extends ObsLiveStatus {
     currentScene?: string;
     scenes?: string[];
+    sceneItems?: ObsSceneItemInfo[];
     filters?: ObsFilterInfo[];
-    error?: string;
+    audioInputs?: string[];
 }
 
 export interface ObsTestResult {
@@ -32,12 +51,16 @@ export interface ObsTestResult {
     obsVersion?: string;
     wsVersion?: string;
     virtualCamActive?: boolean;
+    recording?: boolean;
+    streaming?: boolean;
     error?: string;
 }
 
 export interface ObsActionResult {
     ok: boolean;
     changed?: boolean;
+    active?: boolean;
+    savedPath?: string;
     error?: string;
 }
 
@@ -175,7 +198,6 @@ class ObsConnection {
                     const msg = JSON.parse(text) as { op: number; d?: Record<string, any>; };
 
                     if (msg.op === 0) {
-                        // Hello -> send Identify (op: 1)
                         const d: Record<string, unknown> = {
                             rpcVersion: 1,
                             eventSubscriptions: 0
@@ -193,7 +215,6 @@ class ObsConnection {
                     }
 
                     if (msg.op === 2) {
-                        // Identified
                         clearTimeout(timeout);
                         this.identified = true;
                         this.bumpIdleTimer();
@@ -282,13 +303,40 @@ const obs = new ObsConnection();
 
 export async function obsTestConnection(cfg: ObsConfig): Promise<ObsTestResult> {
     try {
-        const ver = await obs.request(cfg, "GetVersion");
-        const vcam = await obs.request(cfg, "GetVirtualCamStatus").catch(() => ({ outputActive: false }));
+        const [ver, vcam, rec, stream] = await Promise.all([
+            obs.request(cfg, "GetVersion"),
+            obs.request(cfg, "GetVirtualCamStatus").catch(() => ({ outputActive: false })),
+            obs.request(cfg, "GetRecordStatus").catch(() => ({ outputActive: false })),
+            obs.request(cfg, "GetStreamStatus").catch(() => ({ outputActive: false }))
+        ]);
         return {
             ok: true,
             obsVersion: String(ver.obsVersion ?? "unknown"),
             wsVersion: String(ver.obsWebSocketVersion ?? "5"),
-            virtualCamActive: Boolean(vcam.outputActive)
+            virtualCamActive: Boolean(vcam.outputActive),
+            recording: Boolean(rec.outputActive),
+            streaming: Boolean(stream.outputActive)
+        };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsGetLiveStatus(cfg: ObsConfig): Promise<ObsLiveStatus> {
+    try {
+        const [vcam, rec, stream, replay] = await Promise.all([
+            obs.request(cfg, "GetVirtualCamStatus").catch(() => ({ outputActive: false })),
+            obs.request(cfg, "GetRecordStatus").catch(() => ({ outputActive: false, outputPaused: false })),
+            obs.request(cfg, "GetStreamStatus").catch(() => ({ outputActive: false })),
+            obs.request(cfg, "GetReplayBufferStatus").catch(() => ({ outputActive: false }))
+        ]);
+        return {
+            ok: true,
+            virtualCamActive: Boolean(vcam.outputActive),
+            recording: Boolean(rec.outputActive),
+            recordPaused: Boolean(rec.outputPaused),
+            streaming: Boolean(stream.outputActive),
+            replayBufferActive: Boolean(replay.outputActive)
         };
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -300,10 +348,10 @@ export async function obsSetVirtualCam(cfg: ObsConfig, active: boolean): Promise
         const status = await obs.request(cfg, "GetVirtualCamStatus");
         const currentlyActive = Boolean(status.outputActive);
         if (currentlyActive === active) {
-            return { ok: true, changed: false };
+            return { ok: true, changed: false, active };
         }
         await obs.request(cfg, active ? "StartVirtualCam" : "StopVirtualCam");
-        return { ok: true, changed: true };
+        return { ok: true, changed: true, active };
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -311,32 +359,53 @@ export async function obsSetVirtualCam(cfg: ObsConfig, active: boolean): Promise
 
 export async function obsGetSnapshot(cfg: ObsConfig): Promise<ObsSnapshot> {
     try {
-        const [sceneList, vcam] = await Promise.all([
+        const [sceneList, live, inputsRes] = await Promise.all([
             obs.request(cfg, "GetSceneList"),
-            obs.request(cfg, "GetVirtualCamStatus").catch(() => ({ outputActive: false }))
+            obsGetLiveStatus(cfg),
+            obs.request(cfg, "GetInputList").catch(() => ({ inputs: [] }))
         ]);
 
         const currentScene = String(sceneList.currentProgramSceneName ?? "");
         const rawScenes = Array.isArray(sceneList.scenes) ? sceneList.scenes : [];
-        // OBS returns scenes in reverse UI order; reverse so it matches OBS's scene list top-to-bottom
         const scenes = rawScenes
             .map((s: any) => String(s?.sceneName ?? ""))
             .filter(Boolean)
             .reverse();
 
+        const rawInputs = Array.isArray(inputsRes.inputs) ? inputsRes.inputs : [];
+        const audioInputs = rawInputs
+            .filter((inp: any) => {
+                const kind = String(inp?.inputKind ?? "").toLowerCase();
+                return kind.includes("audio") || kind.includes("wasapi") || kind.includes("coreaudio") || kind.includes("pulse") || kind.includes("alsa") || kind.includes("mic");
+            })
+            .map((inp: any) => String(inp?.inputName ?? ""))
+            .filter(Boolean);
+
+        const sceneItems: ObsSceneItemInfo[] = [];
         const filters: ObsFilterInfo[] = [];
+
         if (currentScene) {
             const itemsRes = await obs.request(cfg, "GetSceneItemList", { sceneName: currentScene }).catch(() => ({ sceneItems: [] }));
             const items = Array.isArray(itemsRes.sceneItems) ? itemsRes.sceneItems : [];
             const seenSources = new Set<string>();
-
-            // Include the scene itself + up to 15 unique sources inside the scene
             const sourceNames: string[] = [currentScene];
-            for (const item of items) {
-                const name = String((item as any)?.sourceName ?? "");
-                if (name && !seenSources.has(name) && sourceNames.length < 16) {
-                    seenSources.add(name);
-                    sourceNames.push(name);
+
+            // Reverse so top-most OBS layer appears first
+            for (const item of [...items].reverse()) {
+                const sourceName = String((item as any)?.sourceName ?? "");
+                const sceneItemId = Number((item as any)?.sceneItemId);
+                if (!sourceName || !Number.isFinite(sceneItemId)) continue;
+
+                if (sceneItems.length < 20) {
+                    sceneItems.push({
+                        sceneItemId,
+                        sourceName,
+                        sceneItemEnabled: Boolean((item as any)?.sceneItemEnabled)
+                    });
+                }
+                if (!seenSources.has(sourceName) && sourceNames.length < 16) {
+                    seenSources.add(sourceName);
+                    sourceNames.push(sourceName);
                 }
             }
 
@@ -363,10 +432,16 @@ export async function obsGetSnapshot(cfg: ObsConfig): Promise<ObsSnapshot> {
 
         return {
             ok: true,
-            virtualCamActive: Boolean(vcam.outputActive),
+            virtualCamActive: live.virtualCamActive,
+            recording: live.recording,
+            recordPaused: live.recordPaused,
+            streaming: live.streaming,
+            replayBufferActive: live.replayBufferActive,
             currentScene,
             scenes,
-            filters
+            sceneItems,
+            filters,
+            audioInputs
         };
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -377,6 +452,24 @@ export async function obsSwitchScene(cfg: ObsConfig, sceneName: string): Promise
     try {
         await obs.request(cfg, "SetCurrentProgramScene", { sceneName });
         return { ok: true, changed: true };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsSetSceneItemEnabled(
+    cfg: ObsConfig,
+    sceneName: string,
+    sceneItemId: number,
+    enabled: boolean
+): Promise<ObsActionResult> {
+    try {
+        await obs.request(cfg, "SetSceneItemEnabled", {
+            sceneName,
+            sceneItemId,
+            sceneItemEnabled: enabled
+        });
+        return { ok: true, changed: true, active: enabled };
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -394,6 +487,109 @@ export async function obsSetFilter(
             filterName,
             filterEnabled: enabled
         });
+        return { ok: true, changed: true, active: enabled };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsToggleRecord(cfg: ObsConfig): Promise<ObsActionResult> {
+    try {
+        const res = await obs.request(cfg, "ToggleRecord");
+        return { ok: true, changed: true, active: Boolean(res.outputActive) };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsToggleRecordPause(cfg: ObsConfig): Promise<ObsActionResult> {
+    try {
+        const res = await obs.request(cfg, "ToggleRecordPause");
+        return { ok: true, changed: true, active: Boolean(res.outputPaused) };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsSaveReplay(cfg: ObsConfig, revealInFolder = false): Promise<ObsActionResult> {
+    try {
+        await obs.request(cfg, "SaveReplayBuffer");
+        // Give OBS a moment to flush the replay file before querying its path
+        await new Promise(r => setTimeout(r, 450));
+        const last = await obs.request(cfg, "GetLastReplayBufferReplay").catch(() => ({ savedReplayPath: "" }));
+        const savedPath = String(last.savedReplayPath ?? "");
+
+        if (savedPath) {
+            try {
+                clipboard.writeText(savedPath);
+            } catch {
+                // Ignore clipboard errors
+            }
+            if (revealInFolder && existsSync(savedPath)) {
+                try {
+                    shell.showItemInFolder(savedPath);
+                } catch {
+                    // Ignore shell reveal errors
+                }
+            }
+        }
+        return { ok: true, changed: true, savedPath: savedPath || undefined };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsSetInputMute(cfg: ObsConfig, inputName: string, muted: boolean): Promise<ObsActionResult> {
+    try {
+        await obs.request(cfg, "SetInputMute", { inputName, inputMuted: muted });
+        return { ok: true, changed: true, active: muted };
+    } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+}
+
+export async function obsLaunchMinimized(): Promise<ObsActionResult> {
+    try {
+        if (process.platform === "win32") {
+            const pf = process.env.ProgramFiles || "C:\\Program Files";
+            const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+            const localApp = process.env.LOCALAPPDATA || "";
+            const candidates = [
+                path.join(pf, "obs-studio", "bin", "64bit", "obs64.exe"),
+                path.join(pf86, "obs-studio", "bin", "64bit", "obs64.exe"),
+                localApp ? path.join(localApp, "Programs", "obs-studio", "bin", "64bit", "obs64.exe") : ""
+            ].filter(Boolean);
+
+            const exe = candidates.find(p => existsSync(p));
+            if (!exe) {
+                return { ok: false, error: "Could not find obs64.exe in standard install folders." };
+            }
+
+            // OBS on Windows requires cwd to be its bin/64bit directory to locate locale & data files
+            const child = spawn(exe, ["--minimize-to-tray", "--startvirtualcam"], {
+                cwd: path.dirname(exe),
+                detached: true,
+                stdio: "ignore",
+                windowsHide: true
+            });
+            child.unref();
+            return { ok: true, changed: true };
+        }
+
+        if (process.platform === "darwin") {
+            const child = spawn("open", ["-ga", "OBS", "--args", "--minimize-to-tray", "--startvirtualcam"], {
+                detached: true,
+                stdio: "ignore"
+            });
+            child.unref();
+            return { ok: true, changed: true };
+        }
+
+        const child = spawn("obs", ["--minimize-to-tray", "--startvirtualcam"], {
+            detached: true,
+            stdio: "ignore"
+        });
+        child.unref();
         return { ok: true, changed: true };
     } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
