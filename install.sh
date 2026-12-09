@@ -106,7 +106,11 @@ else
     pkill -x "Discord" 2>/dev/null || pkill -x "discord" 2>/dev/null || true
 fi
 
-node "$PLUGIN_DIR/configure.mjs" "$SETTINGS_DIR/settings.json" "$SETTINGS_DIR/quickCss.css"
+if [ "${AUTO_UPDATE:-0}" = "1" ]; then
+    node "$PLUGIN_DIR/configure.mjs" "$SETTINGS_DIR/settings.json" "$SETTINGS_DIR/quickCss.css" --auto-update
+else
+    node "$PLUGIN_DIR/configure.mjs" "$SETTINGS_DIR/settings.json" "$SETTINGS_DIR/quickCss.css"
+fi
 
 echo "[6/6] Injecting into Discord ($BRANCH)..."
 node scripts/runInstaller.mjs -- --version >/dev/null

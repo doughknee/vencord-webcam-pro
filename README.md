@@ -9,16 +9,22 @@ Forces maximum webcam quality in Discord so your camera stops randomly dropping 
 - **Prevent Resolution Downscaling:** Uses Discord's native no-degradation WebRTC encoder preference.
 - **Flip Own Preview (Local-Only):** Independently toggle horizontal (un-mirror) and vertical flip for your own camera preview without changing what anyone else sees.
 - **Live Updates:** Changing sliders or toggles in **Settings -> Vencord -> Plugins -> WebcamPro** applies mid-call immediately.
-- **Auto-Updates on Discord Launch:** Whenever Discord opens, WebcamPro silently checks GitHub in the background (zero console popups), pulls any new update, rebuilds in <1s, and reloads cleanly if you're not in a voice call. Can be toggled off in plugin settings.
+- **Opt-In Auto-Updates & One-Click Update Check:** Off by default for security transparency. Enable **Auto-Update on Discord Launch** in plugin settings (or pass `-AutoUpdate` / `AUTO_UPDATE=1` on install) for silent background fast-forward updates on launch, or click **Check for Updates Now** anytime.
 
 ## Install or Update
 
-Requires `git` and `Node.js 22+` (`pnpm` is installed automatically if missing). Running the same command later pulls the latest Vencord + latest WebcamPro, rebuilds, and reinjects.
+On Windows 10/11, the installer automatically installs `Git`, `Node.js 22+`, and `pnpm` via `winget` if missing, builds Vencord with `WebcamPro`, enables it cleanly in `settings.json`, and injects it into Discord.
 
 ### Windows (PowerShell)
 
 ```powershell
 irm https://raw.githubusercontent.com/doughknee/vencord-webcam-pro/main/install.ps1 | iex
+```
+
+To opt into automatic background updates from install:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doughknee/vencord-webcam-pro/main/install.ps1))) -AutoUpdate
 ```
 
 ### macOS / Linux
@@ -27,12 +33,10 @@ irm https://raw.githubusercontent.com/doughknee/vencord-webcam-pro/main/install.
 curl -fsSL https://raw.githubusercontent.com/doughknee/vencord-webcam-pro/main/install.sh | bash
 ```
 
-### Via Claude Code (or any coding agent)
+*(Prefix with `AUTO_UPDATE=1` to opt into automatic updates on launch.)*
 
-Paste this prompt:
+## Verify It's Working
 
-> Clone/install `https://github.com/doughknee/vencord-webcam-pro` into my Vencord by running its `install.ps1` (Windows) or `install.sh` (macOS/Linux), then confirm `WebcamPro` is enabled in Vencord settings.
-
-## Recommended Discord Setting
-
-In Discord **Settings -> Voice & Video -> Quality of Service**, turn **OFF** *Enable Quality of Service High Packet Priority* — Windows/routers frequently mishandle QoS tags and trigger WebRTC bitrate drops.
+1. Join a voice channel and turn on your webcam.
+2. Click the green **Voice Connected** signal icon -> **Debug** -> **Outbound** to see your live resolution, FPS, and bitrate hold steady.
+3. **Recommended Discord setting:** Go to **Settings -> Voice & Video -> Quality of Service** and turn **OFF** *Enable Quality of Service High Packet Priority* — Windows and routers frequently mishandle QoS tags and cause WebRTC bitrate collapses.

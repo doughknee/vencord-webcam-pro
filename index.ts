@@ -5,10 +5,11 @@
  */
 
 import { definePluginSettings } from "@api/Settings";
+import { Button } from "@components/Button";
 import { Logger } from "@utils/Logger";
 import { relaunch } from "@utils/native";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { SelectedChannelStore, showToast } from "@webpack/common";
+import { React, SelectedChannelStore, showToast } from "@webpack/common";
 
 const logger = new Logger("WebcamPro");
 
@@ -138,22 +139,33 @@ function refreshActiveConnections() {
     }
 }
 
-async function runAutoUpdateCheck() {
-    if (!isRunning || !settings.store.autoUpdate || !Native?.checkAndUpdate) return;
+async function runAutoUpdateCheck(manual = false) {
+    if (!Native?.checkAndUpdate) {
+        if (manual) {
+            showToast({ text: "WebcamPro updater is only available on Discord Desktop.", variant: "critical" });
+        }
+        return null;
+    }
+    if (!manual && (!isRunning || !settings.store.autoUpdate)) return null;
 
-    try {
-        if (sessionStorage.getItem(SESSION_CHECKED_KEY) === "1") return;
-    } catch {
-        // Ignore sessionStorage errors
+    if (!manual) {
+        try {
+            if (sessionStorage.getItem(SESSION_CHECKED_KEY) === "1") return null;
+        } catch {
+            // Ignore sessionStorage errors
+        }
     }
 
     try {
         const res = await Native.checkAndUpdate();
-        if (!isRunning) return;
+        if (!manual && !isRunning) return null;
 
         if (res.status === "error") {
-            logger.warn("Auto-update check failed:", res.reason);
-            return;
+            logger.warn("Update check failed:", res.reason);
+            if (manual) {
+                showToast({ text: `WebcamPro update failed: ${res.reason ?? "unknown error"}`, variant: "critical", duration: 6000 });
+            }
+            return res;
         }
 
         try {
@@ -162,7 +174,21 @@ async function runAutoUpdateCheck() {
             // Ignore sessionStorage errors
         }
 
-        logger.info("Auto-update check:", res);
+        logger.info("Update check:", res);
+
+        if (res.status === "up-to-date") {
+            if (manual) {
+                showToast({ text: `WebcamPro is up to date (${res.commit ?? "latest"}).`, variant: "success" });
+            }
+            return res;
+        }
+
+        if (res.status === "skipped") {
+            if (manual) {
+                showToast({ text: `WebcamPro update skipped (${res.reason ?? "local changes"}).`, variant: "default" });
+            }
+            return res;
+        }
 
         if (res.status === "updated") {
             const inVoiceCall = Boolean(SelectedChannelStore?.getVoiceChannelId?.());
@@ -196,9 +222,34 @@ async function runAutoUpdateCheck() {
                 });
             }
         }
+        return res;
     } catch (err) {
-        logger.warn("Auto-update check threw:", err);
+        logger.warn("Update check threw:", err);
+        if (manual) {
+            showToast({ text: "WebcamPro update check failed. See console for details.", variant: "critical" });
+        }
+        return null;
     }
+}
+
+function CheckForUpdatesComponent() {
+    const [checking, setChecking] = React.useState(false);
+
+    async function onClick() {
+        if (checking) return;
+        setChecking(true);
+        try {
+            await runAutoUpdateCheck(true);
+        } finally {
+            setChecking(false);
+        }
+    }
+
+    return React.createElement(
+        Button,
+        { onClick, disabled: checking },
+        checking ? "Checking for Updates..." : "Check for Updates Now"
+    );
 }
 
 const settings = definePluginSettings({
@@ -272,21 +323,25 @@ const settings = definePluginSettings({
     },
     autoUpdate: {
         type: OptionType.BOOLEAN,
-        displayName: "Auto-Update on Discord Launch",
-        description: "Silently checks GitHub for fast-forward WebcamPro updates when Discord opens and rebuilds in the background (skips dirty or diverged checkouts).",
-        default: true
+        displayName: "Auto-Update on Discord Launch (Opt-In)",
+        description: "When enabled, silently checks GitHub for fast-forward WebcamPro updates when Discord opens and rebuilds in the background (skips dirty or diverged checkouts).",
+        default: false
     },
     autoReloadOnUpdate: {
         type: OptionType.BOOLEAN,
         displayName: "Auto-Reload After Update",
         description: "Automatically reloads or restarts Discord once an update finishes building (skipped if you are in a voice call).",
         default: true
+    },
+    checkForUpdates: {
+        type: OptionType.COMPONENT,
+        component: CheckForUpdatesComponent
     }
 });
 
 export default definePlugin({
     name: "WebcamPro",
-    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping, and auto-updates on Discord launch.",
+    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, and adds local-only horizontal/vertical preview flipping.",
     authors: [{ name: "Doni", id: 0n }],
     settings,
 
@@ -315,7 +370,7 @@ export default definePlugin({
         if (settings.store.autoUpdate) {
             updateTimer = window.setTimeout(() => {
                 updateTimer = null;
-                void runAutoUpdateCheck();
+                void runAutoUpdateCheck(false);
             }, 3000);
         }
 

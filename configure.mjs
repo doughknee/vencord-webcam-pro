@@ -8,6 +8,7 @@ import path from "path";
 
 const settingsPath = process.argv[2];
 const quickCssPath = process.argv[3];
+const optInAutoUpdate = process.argv.includes("--auto-update");
 
 if (!settingsPath) {
     console.error("Usage: node configure.mjs <settings.json> [quickCss.css]");
@@ -46,7 +47,11 @@ if (wp.maxBitrateKbps === undefined) wp.maxBitrateKbps = 6000;
 if (wp.preventDegradation === undefined) wp.preventDegradation = true;
 if (wp.flipHorizontal === undefined) wp.flipHorizontal = true;
 if (wp.flipVertical === undefined) wp.flipVertical = false;
-if (wp.autoUpdate === undefined) wp.autoUpdate = true;
+if (optInAutoUpdate) {
+    wp.autoUpdate = true;
+} else if (wp.autoUpdate === undefined) {
+    wp.autoUpdate = false;
+}
 if (wp.autoReloadOnUpdate === undefined) wp.autoReloadOnUpdate = true;
 
 data.plugins.WebcamPro = wp;

@@ -3,11 +3,12 @@ param(
     [ValidateSet("stable", "ptb", "canary")]
     [string]$Branch = "stable",
     [string]$RepoUrl = "https://github.com/doughknee/vencord-webcam-pro.git",
+    [switch]$AutoUpdate,
     [switch]$NoInject
 )
 
 & {
-    param($VencordDir, $Branch, $RepoUrl, $NoInject)
+    param($VencordDir, $Branch, $RepoUrl, $AutoUpdate, $NoInject)
 
     $ErrorActionPreference = "Stop"
 
@@ -274,7 +275,9 @@ param(
     $settingsFile = Join-Path $vencordDataDir "settings\settings.json"
     $quickCssFile = Join-Path $vencordDataDir "settings\quickCss.css"
     $configureScript = Join-Path $pluginDir "configure.mjs"
-    & $nodeExe $configureScript $settingsFile $quickCssFile
+    $configureArgs = @($configureScript, $settingsFile, $quickCssFile)
+    if ($AutoUpdate) { $configureArgs += "--auto-update" }
+    & $nodeExe @configureArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to configure $settingsFile"
     }
@@ -323,4 +326,4 @@ param(
     }
     Write-Host "1. Open Settings -> Vencord -> Plugins -> WebcamPro to adjust sliders & preview flip."
     Write-Host "2. Recommended: Settings -> Voice & Video -> turn OFF 'Enable Quality of Service High Packet Priority'."
-} $VencordDir $Branch $RepoUrl $NoInject
+} $VencordDir $Branch $RepoUrl $AutoUpdate $NoInject
