@@ -9,7 +9,16 @@ import { Button } from "@components/Button";
 import { Logger } from "@utils/Logger";
 import { relaunch } from "@utils/native";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
-import { React, SelectedChannelStore, showToast } from "@webpack/common";
+import { MediaEngineStore, React, SelectedChannelStore, showToast } from "@webpack/common";
+
+import { openCameraCheckModal } from "./CameraCheckModal";
+import {
+    createCameraCheckButton,
+    createUserContextPatch,
+    createVideoDeviceContextPatch,
+    WebcamProMenuActions
+} from "./ContextMenu";
+import { clearStatsHud, StatsConnectionLike, updateStatsHud } from "./StatsHud";
 
 const logger = new Logger("WebcamPro");
 
@@ -43,8 +52,7 @@ interface VideoQuality {
     localWant?: number;
 }
 
-interface RtcConnectionLike {
-    destroyed?: boolean;
+interface RtcConnectionLike extends StatsConnectionLike {
     sourceDesktopDegradationPreference?: unknown;
     updateVideoQuality?: () => void;
     applyVideoTransportOptions?: () => void;
@@ -60,6 +68,8 @@ let isRunning = false;
 let lastAppliedQuality: Record<string, unknown> | null = null;
 let updateTimer: number | null = null;
 let reloadTimer: number | null = null;
+let statsInterval: number | null = null;
+let statsTickInFlight = false;
 
 function cloneWithPrototype<T extends object>(obj: T, patch: Partial<T>): T {
     return Object.assign(Object.create(Object.getPrototypeOf(obj)), obj, patch);
@@ -137,6 +147,78 @@ function refreshActiveConnections() {
             logger.warn("Failed to refresh active RTC connection quality", err);
         }
     }
+}
+
+function syncStatsPolling() {
+    if (!isRunning || !settings.store.showStatsOverlay) {
+        if (statsInterval !== null) {
+            window.clearInterval(statsInterval);
+            statsInterval = null;
+        }
+        clearStatsHud();
+        return;
+    }
+
+    if (statsInterval === null) {
+        statsInterval = window.setInterval(() => {
+            if (!isRunning || !settings.store.showStatsOverlay) {
+                clearStatsHud();
+                return;
+            }
+            pruneDestroyedConnections();
+            if (activeConnections.size === 0) {
+                clearStatsHud();
+                return;
+            }
+            if (statsTickInFlight) return;
+            statsTickInFlight = true;
+            void updateStatsHud(activeConnections).finally(() => {
+                statsTickInFlight = false;
+            });
+        }, 1000);
+    }
+}
+
+function getDiscordSelectedCameraName(): string | null {
+    try {
+        const store = MediaEngineStore as unknown as {
+            getVideoDeviceId?: () => string;
+            getVideoDevices?: () => Record<string, { name?: string; }>;
+        } | undefined;
+        const id = store?.getVideoDeviceId?.();
+        const devices = store?.getVideoDevices?.();
+        return (id && devices?.[id]?.name) ? devices[id].name! : null;
+    } catch {
+        return null;
+    }
+}
+
+function launchCameraCheckModal() {
+    openCameraCheckModal({
+        getSettings: () => ({
+            resolution: settings.store.resolution,
+            fps: Number(settings.store.fps) === 60 ? 60 : 30,
+            flipHorizontal: settings.store.flipHorizontal,
+            flipVertical: settings.store.flipVertical
+        }),
+        onToggleFlipH: () => {
+            settings.store.flipHorizontal = !settings.store.flipHorizontal;
+            updatePreviewFlipCss();
+        },
+        onToggleFlipV: () => {
+            settings.store.flipVertical = !settings.store.flipVertical;
+            updatePreviewFlipCss();
+        },
+        onChangeResolution: res => {
+            settings.store.resolution = res;
+            refreshActiveConnections();
+        },
+        onChangeFps: fps => {
+            settings.store.fps = fps;
+            refreshActiveConnections();
+        },
+        getDiscordSelectedCameraName
+    });
 }
 
 async function runAutoUpdateCheck(manual = false) {
@@ -338,6 +420,19 @@ const settings = definePluginSettings({
         default: false,
         onChange: () => updatePreviewFlipCss()
     },
+    showStatsOverlay: {
+        type: OptionType.BOOLEAN,
+        displayName: "Show Live Stats Pill on Preview",
+        description: "Displays a subtle live resolution, FPS, and bitrate badge on your own webcam preview during calls.",
+        default: true,
+        onChange: () => syncStatsPolling()
+    },
+    showPanelButton: {
+        type: OptionType.BOOLEAN,
+        displayName: "Show Camera Check Button in Bottom Panel",
+        description: "Adds a one-click local Camera Check preview button next to Mute and Deafen.",
+        default: true
+    },
     autoUpdate: {
         type: OptionType.BOOLEAN,
         displayName: "Auto-Update on Discord Launch (Opt-In)",
@@ -356,11 +451,60 @@ const settings = definePluginSettings({
     }
 });
 
+const menuActions: WebcamProMenuActions = {
+    getState: () => ({
+        forceQuality: settings.store.forceQuality,
+        resolution: settings.store.resolution,
+        fps: Number(settings.store.fps) === 60 ? 60 : 30,
+        flipHorizontal: settings.store.flipHorizontal,
+        flipVertical: settings.store.flipVertical,
+        showStatsOverlay: settings.store.showStatsOverlay
+    }),
+    toggleForceQuality: () => {
+        settings.store.forceQuality = !settings.store.forceQuality;
+        refreshActiveConnections();
+    },
+    toggleFlipH: () => {
+        settings.store.flipHorizontal = !settings.store.flipHorizontal;
+        updatePreviewFlipCss();
+    },
+    toggleFlipV: () => {
+        settings.store.flipVertical = !settings.store.flipVertical;
+        updatePreviewFlipCss();
+    },
+    toggleStatsOverlay: () => {
+        settings.store.showStatsOverlay = !settings.store.showStatsOverlay;
+        syncStatsPolling();
+    },
+    setResolution: res => {
+        settings.store.resolution = res;
+        refreshActiveConnections();
+    },
+    setFps: fps => {
+        settings.store.fps = fps;
+        refreshActiveConnections();
+    },
+    openCameraCheck: () => launchCameraCheckModal()
+};
+
+const CameraCheckPanelButton = createCameraCheckButton(
+    () => {
+        const { showPanelButton } = settings.use(["showPanelButton"]);
+        return isRunning && showPanelButton;
+    },
+    () => launchCameraCheckModal()
+);
+
 export default definePlugin({
     name: "WebcamPro",
-    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, and adds local-only horizontal/vertical preview flipping.",
+    description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, adds local-only preview flipping, live stats pill, and a pre-call Camera Check modal.",
     authors: [{ name: "doughknee", id: 297795474868535298n }],
     settings,
+
+    contextMenus: {
+        "user-context": createUserContextPatch(menuActions),
+        "video-device-context": createVideoDeviceContextPatch(menuActions)
+    },
 
     patches: [
         {
@@ -376,13 +520,23 @@ export default definePlugin({
                 match: /applyQualityConstraints\((\i),(\i)\)\{let (\i)=this\.getQuality\(\2\);/,
                 replace: "applyQualityConstraints($1,$2){let $3=this.getQuality($2);$self.applyDegradationOverride(this,$1);"
             }
+        },
+        {
+            find: "#{intl::USER_PROFILE_ACCOUNT_POPOUT_BUTTON_A11Y_LABEL}",
+            replacement: {
+                match: /children:\[(?=.{0,25}?accountContainerRef)/,
+                replace: "children:[$self.CameraCheckButton(arguments[0]),"
+            }
         }
     ],
+
+    CameraCheckButton: CameraCheckPanelButton,
 
     start() {
         isRunning = true;
         updatePreviewFlipCss();
         refreshActiveConnections();
+        syncStatsPolling();
 
         if (settings.store.autoUpdate) {
             updateTimer = window.setTimeout(() => {
@@ -411,6 +565,7 @@ export default definePlugin({
             window.clearTimeout(reloadTimer);
             reloadTimer = null;
         }
+        syncStatsPolling();
         updatePreviewFlipCss();
         refreshActiveConnections();
         activeConnections.clear();
@@ -424,6 +579,7 @@ export default definePlugin({
             if (isRunning && manager.connection && !manager.connection.destroyed) {
                 pruneDestroyedConnections();
                 activeConnections.add(manager.connection);
+                syncStatsPolling();
             }
 
             if (!isRunning || !settings.store.forceQuality) {
