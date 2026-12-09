@@ -6,15 +6,25 @@
 
 import { definePluginSettings } from "@api/Settings";
 import { Logger } from "@utils/Logger";
+import { relaunch } from "@utils/native";
 import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import { SelectedChannelStore, showToast } from "@webpack/common";
 
 const logger = new Logger("WebcamPro");
 
-const Native = VencordNative.pluginHelpers.WebcamPro as PluginNative<typeof import("./native")> | undefined;
+const Native = (typeof VencordNative !== "undefined"
+    ? VencordNative?.pluginHelpers?.WebcamPro
+    : undefined) as PluginNative<typeof import("./native")> | undefined;
 
 const STYLE_ID = "webcam-pro-flip-css";
 const SESSION_CHECKED_KEY = "webcamProUpdateChecked";
+
+const ALLOWED_RESOLUTIONS: Record<string, { width: number; height: number; }> = {
+    "1280x720": { width: 1280, height: 720 },
+    "1920x1080": { width: 1920, height: 1080 },
+    "2560x1440": { width: 2560, height: 1440 },
+    "3840x2160": { width: 3840, height: 2160 }
+};
 
 interface VideoResolution {
     width: number;
@@ -48,13 +58,38 @@ const activeConnections = new Set<RtcConnectionLike>();
 let isRunning = false;
 let lastAppliedQuality: Record<string, unknown> | null = null;
 let updateTimer: number | null = null;
+let reloadTimer: number | null = null;
 
-function parseResolution(value: string): { width: number; height: number; } {
-    const [w, h] = value.split("x").map(Number);
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
-        return { width: 1920, height: 1080 };
+function cloneWithPrototype<T extends object>(obj: T, patch: Partial<T>): T {
+    return Object.assign(Object.create(Object.getPrototypeOf(obj)), obj, patch);
+}
+
+function getValidatedResolution(value: unknown): { width: number; height: number; } {
+    if (typeof value === "string" && Object.prototype.hasOwnProperty.call(ALLOWED_RESOLUTIONS, value)) {
+        return ALLOWED_RESOLUTIONS[value];
     }
-    return { width: w, height: h };
+    return ALLOWED_RESOLUTIONS["1920x1080"];
+}
+
+function getValidatedFps(value: unknown): number {
+    const n = Number(value);
+    return n === 60 ? 60 : 30;
+}
+
+function getValidatedBitratesBps(minKbpsRaw: unknown, maxKbpsRaw: unknown): { minBps: number; maxBps: number; } {
+    const minKbps = Number.isFinite(Number(minKbpsRaw)) ? Math.min(20_000, Math.max(150, Number(minKbpsRaw))) : 2500;
+    const maxKbps = Number.isFinite(Number(maxKbpsRaw)) ? Math.min(20_000, Math.max(150, Number(maxKbpsRaw))) : 6000;
+    const maxBps = Math.round(maxKbps * 1000);
+    const minBps = Math.min(maxBps, Math.round(minKbps * 1000));
+    return { minBps, maxBps };
+}
+
+function pruneDestroyedConnections() {
+    for (const conn of activeConnections) {
+        if (conn.destroyed) {
+            activeConnections.delete(conn);
+        }
+    }
 }
 
 function updatePreviewFlipCss() {
@@ -92,11 +127,8 @@ function updatePreviewFlipCss() {
 }
 
 function refreshActiveConnections() {
+    pruneDestroyedConnections();
     for (const conn of activeConnections) {
-        if (conn.destroyed) {
-            activeConnections.delete(conn);
-            continue;
-        }
         try {
             conn.updateVideoQuality?.();
             conn.applyVideoTransportOptions?.();
@@ -106,43 +138,66 @@ function refreshActiveConnections() {
     }
 }
 
-async function runAutoUpdateCheck(force = false) {
-    if (!Native?.checkAndUpdate) return null;
-    if (!force && !settings.store.autoUpdate) return null;
+async function runAutoUpdateCheck() {
+    if (!isRunning || !settings.store.autoUpdate || !Native?.checkAndUpdate) return;
 
     try {
-        if (!force && sessionStorage.getItem(SESSION_CHECKED_KEY) === "1") {
-            return null;
-        }
-        sessionStorage.setItem(SESSION_CHECKED_KEY, "1");
+        if (sessionStorage.getItem(SESSION_CHECKED_KEY) === "1") return;
     } catch {
         // Ignore sessionStorage errors
     }
 
     try {
         const res = await Native.checkAndUpdate();
+        if (!isRunning) return;
+
+        if (res.status === "error") {
+            logger.warn("Auto-update check failed:", res.reason);
+            return;
+        }
+
+        try {
+            sessionStorage.setItem(SESSION_CHECKED_KEY, "1");
+        } catch {
+            // Ignore sessionStorage errors
+        }
+
         logger.info("Auto-update check:", res);
 
         if (res.status === "updated") {
             const inVoiceCall = Boolean(SelectedChannelStore?.getVoiceChannelId?.());
+            const needsRestart = Boolean(res.nativeChanged);
+
             if (settings.store.autoReloadOnUpdate && !inVoiceCall) {
                 showToast({
-                    text: `WebcamPro updated (${res.commit ?? "latest"}) - reloading Discord...`,
+                    text: needsRestart
+                        ? `WebcamPro updated (${res.commit ?? "latest"}) - restarting Discord...`
+                        : `WebcamPro updated (${res.commit ?? "latest"}) - reloading Discord...`,
                     variant: "success"
                 });
-                window.setTimeout(() => location.reload(), 1500);
+
+                reloadTimer = window.setTimeout(() => {
+                    reloadTimer = null;
+                    if (!isRunning || !settings.store.autoReloadOnUpdate) return;
+                    if (SelectedChannelStore?.getVoiceChannelId?.()) return;
+                    if (needsRestart) {
+                        relaunch();
+                    } else {
+                        location.reload();
+                    }
+                }, 1500);
             } else {
                 showToast({
-                    text: `WebcamPro updated (${res.commit ?? "latest"}) - press Ctrl+R when ready.`,
+                    text: needsRestart
+                        ? `WebcamPro updated (${res.commit ?? "latest"}) - restart Discord when ready.`
+                        : `WebcamPro updated (${res.commit ?? "latest"}) - press Ctrl+R when ready.`,
                     variant: "success",
                     duration: 6000
                 });
             }
         }
-        return res;
     } catch (err) {
-        logger.warn("Auto-update check failed", err);
-        return null;
+        logger.warn("Auto-update check threw:", err);
     }
 }
 
@@ -157,7 +212,7 @@ const settings = definePluginSettings({
     resolution: {
         type: OptionType.SELECT,
         displayName: "Webcam Resolution",
-        description: "Target capture and encode resolution for your webcam (clamped to what your camera supports).",
+        description: "Target capture and encode resolution for your webcam.",
         options: [
             { label: "720p (1280x720)", value: "1280x720" },
             { label: "1080p (1920x1080)", value: "1920x1080", default: true },
@@ -169,7 +224,7 @@ const settings = definePluginSettings({
     fps: {
         type: OptionType.SELECT,
         displayName: "Webcam Frame Rate",
-        description: "Target frame rate. Also stops Discord from halving FPS after 15 seconds of silence or when muted.",
+        description: "Target frame rate. Also prevents Discord from halving FPS after 15 seconds of silence or when muted.",
         options: [
             { label: "30 FPS", value: 30, default: true },
             { label: "60 FPS", value: 60 }
@@ -179,7 +234,7 @@ const settings = definePluginSettings({
     minBitrateKbps: {
         type: OptionType.SLIDER,
         displayName: "Minimum Bitrate (kbps)",
-        description: "Lowest bitrate Discord is allowed to drop your webcam to (stock Discord floor is 150 kbps).",
+        description: "Lowest bitrate Discord is allowed to drop your webcam to (stock Discord floor is 150 kbps; clamped to Maximum Bitrate).",
         markers: [500, 1000, 1500, 2000, 2500, 3000, 4000, 5000],
         default: 2500,
         stickToMarkers: false,
@@ -218,13 +273,13 @@ const settings = definePluginSettings({
     autoUpdate: {
         type: OptionType.BOOLEAN,
         displayName: "Auto-Update on Discord Launch",
-        description: "Silently checks GitHub for WebcamPro updates when Discord opens and rebuilds in the background (never overwrites local edits).",
+        description: "Silently checks GitHub for fast-forward WebcamPro updates when Discord opens and rebuilds in the background (skips dirty or diverged checkouts).",
         default: true
     },
     autoReloadOnUpdate: {
         type: OptionType.BOOLEAN,
         displayName: "Auto-Reload After Update",
-        description: "Automatically reloads Discord once an update finishes building (skipped if you are already in a voice call).",
+        description: "Automatically reloads or restarts Discord once an update finishes building (skipped if you are in a voice call).",
         default: true
     }
 });
@@ -238,16 +293,17 @@ export default definePlugin({
     patches: [
         {
             find: "getGoliveQuality(",
-            replacement: [
-                {
-                    match: /return (null!=this\.qualityOverwrite\?new \i\(\{encode:\i\.extend\(\i\.encode,this\.qualityOverwrite\.encode\),capture:\i\.extend\(\i\.capture,this\.qualityOverwrite\.capture\),bitrateMin:this\.qualityOverwrite\.bitrateMin\?\?\i\.bitrateMin,bitrateMax:this\.qualityOverwrite\.bitrateMax\?\?\i\.bitrateMax,bitrateTarget:this\.qualityOverwrite\.bitrateTarget\?\?\i\.bitrateTarget,localWant:\i\.localWant\}\):\i)\}/,
-                    replace: "return $self.overrideQuality(this,$1)}"
-                },
-                {
-                    match: /applyQualityConstraints\((\i),(\i)\)\{let (\i)=this\.getQuality\(\2\);/,
-                    replace: "applyQualityConstraints($1,$2){let $3=this.getQuality($2);$self.applyDegradationOverride(this,$1);"
-                }
-            ]
+            replacement: {
+                match: /return (null!=this\.qualityOverwrite\?new \i\(\{encode:\i\.extend\(\i\.encode,this\.qualityOverwrite\.encode\),capture:\i\.extend\(\i\.capture,this\.qualityOverwrite\.capture\),bitrateMin:this\.qualityOverwrite\.bitrateMin\?\?\i\.bitrateMin,bitrateMax:this\.qualityOverwrite\.bitrateMax\?\?\i\.bitrateMax,bitrateTarget:this\.qualityOverwrite\.bitrateTarget\?\?\i\.bitrateTarget,localWant:\i\.localWant\}\):\i)\}/,
+                replace: "return $self.overrideQuality(this,$1)}"
+            }
+        },
+        {
+            find: "getGoliveQuality(",
+            replacement: {
+                match: /applyQualityConstraints\((\i),(\i)\)\{let (\i)=this\.getQuality\(\2\);/,
+                replace: "applyQualityConstraints($1,$2){let $3=this.getQuality($2);$self.applyDegradationOverride(this,$1);"
+            }
         }
     ],
 
@@ -259,7 +315,7 @@ export default definePlugin({
         if (settings.store.autoUpdate) {
             updateTimer = window.setTimeout(() => {
                 updateTimer = null;
-                void runAutoUpdateCheck(false);
+                void runAutoUpdateCheck();
             }, 3000);
         }
 
@@ -269,9 +325,7 @@ export default definePlugin({
                 settings: { ...settings.store },
                 activeConnections: activeConnections.size,
                 lastAppliedQuality
-            }),
-            refresh: () => refreshActiveConnections(),
-            checkUpdate: () => runAutoUpdateCheck(true)
+            })
         };
     },
 
@@ -281,61 +335,64 @@ export default definePlugin({
             window.clearTimeout(updateTimer);
             updateTimer = null;
         }
+        if (reloadTimer !== null) {
+            window.clearTimeout(reloadTimer);
+            reloadTimer = null;
+        }
         updatePreviewFlipCss();
         refreshActiveConnections();
+        activeConnections.clear();
         delete (window as unknown as Record<string, unknown>).__webcamPro;
     },
 
     overrideQuality(manager: VideoQualityManagerLike, quality: VideoQuality): VideoQuality {
-        if (!manager || manager.isStreamContext) return quality;
+        try {
+            if (!manager || manager.isStreamContext || !quality) return quality;
 
-        if (manager.connection && !manager.connection.destroyed) {
-            activeConnections.add(manager.connection);
-        }
+            if (isRunning && manager.connection && !manager.connection.destroyed) {
+                pruneDestroyedConnections();
+                activeConnections.add(manager.connection);
+            }
 
-        if (!isRunning || !settings.store.forceQuality || !quality) {
+            if (!isRunning || !settings.store.forceQuality) {
+                return quality;
+            }
+
+            const { width, height } = getValidatedResolution(settings.store.resolution);
+            const fps = getValidatedFps(settings.store.fps);
+            const pixelCount = width * height;
+            const { minBps, maxBps } = getValidatedBitratesBps(
+                settings.store.minBitrateKbps,
+                settings.store.maxBitrateKbps
+            );
+
+            const resPatch: VideoResolution = { width, height, framerate: fps, pixelCount };
+            const capture = quality.capture ? cloneWithPrototype(quality.capture, resPatch) : { ...resPatch };
+            const encode = quality.encode ? cloneWithPrototype(quality.encode, resPatch) : { ...resPatch };
+
+            const nextQuality = cloneWithPrototype(quality, {
+                capture,
+                encode,
+                bitrateMin: minBps,
+                bitrateMax: maxBps,
+                bitrateTarget: maxBps,
+                localWant: 100
+            });
+
+            lastAppliedQuality = {
+                width,
+                height,
+                fps,
+                bitrateMin: minBps,
+                bitrateMax: maxBps,
+                bitrateTarget: maxBps
+            };
+
+            return nextQuality;
+        } catch (err) {
+            logger.warn("overrideQuality failed; falling back to Discord default", err);
             return quality;
         }
-
-        const { width, height } = parseResolution(settings.store.resolution);
-        const fps = Number(settings.store.fps) || 30;
-        const pixelCount = width * height;
-        const minBps = Math.max(150_000, Math.round(settings.store.minBitrateKbps * 1000));
-        const maxBps = Math.max(minBps, Math.round(settings.store.maxBitrateKbps * 1000));
-
-        if (quality.capture) {
-            quality.capture.width = width;
-            quality.capture.height = height;
-            quality.capture.framerate = fps;
-            quality.capture.pixelCount = pixelCount;
-        } else {
-            quality.capture = { width, height, framerate: fps, pixelCount };
-        }
-
-        if (quality.encode) {
-            quality.encode.width = width;
-            quality.encode.height = height;
-            quality.encode.framerate = fps;
-            quality.encode.pixelCount = pixelCount;
-        } else {
-            quality.encode = { width, height, framerate: fps, pixelCount };
-        }
-
-        quality.bitrateMin = minBps;
-        quality.bitrateMax = maxBps;
-        quality.bitrateTarget = maxBps;
-        quality.localWant = 100;
-
-        lastAppliedQuality = {
-            width,
-            height,
-            fps,
-            bitrateMin: minBps,
-            bitrateMax: maxBps,
-            bitrateTarget: maxBps
-        };
-
-        return quality;
     },
 
     applyDegradationOverride(manager: VideoQualityManagerLike, constraints: Record<string, unknown>) {
