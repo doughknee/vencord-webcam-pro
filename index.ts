@@ -252,6 +252,15 @@ function CheckForUpdatesComponent() {
     );
 }
 
+function formatBitrateMarker(kbps: number): string {
+    const mbps = kbps / 1000;
+    return Number.isInteger(mbps) ? `${mbps}M` : `${mbps.toFixed(1)}M`;
+}
+
+function formatBitrateValue(kbps: number): string {
+    return `${Math.round(kbps)} kbps`;
+}
+
 const settings = definePluginSettings({
     forceQuality: {
         type: OptionType.BOOLEAN,
@@ -289,6 +298,10 @@ const settings = definePluginSettings({
         markers: [500, 1000, 1500, 2000, 2500, 3000, 4000, 5000],
         default: 2500,
         stickToMarkers: false,
+        componentProps: {
+            onMarkerRender: formatBitrateMarker,
+            onValueRender: formatBitrateValue
+        },
         onChange: () => refreshActiveConnections()
     },
     maxBitrateKbps: {
@@ -298,6 +311,10 @@ const settings = definePluginSettings({
         markers: [2500, 3500, 4500, 6000, 8000, 10000],
         default: 6000,
         stickToMarkers: false,
+        componentProps: {
+            onMarkerRender: formatBitrateMarker,
+            onValueRender: formatBitrateValue
+        },
         onChange: () => refreshActiveConnections()
     },
     preventDegradation: {
@@ -342,7 +359,7 @@ const settings = definePluginSettings({
 export default definePlugin({
     name: "WebcamPro",
     description: "Forces maximum webcam resolution, FPS, and bitrate floor to prevent random quality drops, and adds local-only horizontal/vertical preview flipping.",
-    authors: [{ name: "Doni", id: 0n }],
+    authors: [{ name: "doughknee", id: 297795474868535298n }],
     settings,
 
     patches: [
